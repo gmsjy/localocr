@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/localocr",
+    "apps/localocr-worker",
+    "crates/ocr-core",
+    "crates/rapidocr-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

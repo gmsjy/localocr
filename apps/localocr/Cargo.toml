@@ -1,0 +1,63 @@
+[package]
+name = "localocr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+default-run = "localocr"
+
+[features]
+default = []
+directml = ["localocr-core/directml"]
+
+[dependencies]
+arboard = "3.7"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+localocr-core = { path = "../../crates/ocr-core" }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "system-tray",
+    "image-default-formats",
+    "accessibility",
+    "compat-1-18",
+] }
+tylax = { version = "0.3.8", default-features = false }
+typst = "0.15.1"
+typst-assets = { version = "0.15.1", features = ["fonts"] }
+typst-layout = "0.15.1"
+typst-svg = "0.15.1"
+xcap = "0.10.1"
+toml = "0.8"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[bin]]
+name = "localocr"
+path = "src/main.rs"
+
+[[bin]]
+name = "localocr-cli"
+path = "src/bin/localocr-cli.rs"
+
+[[bin]]
+name = "localocr-bench"
+path = "src/bin/localocr-bench.rs"

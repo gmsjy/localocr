@@ -1,0 +1,12 @@
+/target/
+/models/
+/dist/
+/benchdata/
+*.onnx
+*.gguf
+*.part
+/docs/audits/*/
+*.log
+*.tmp
+.idea/
+.vscode/
