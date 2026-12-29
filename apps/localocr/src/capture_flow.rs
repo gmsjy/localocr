@@ -10,7 +10,8 @@ use slint::{
 };
 
 use crate::capture::{MonitorFrame, capture_monitors, crop_logical_selection};
-use crate::controller::{AppController, CaptureStart};
+use crate::controller::{AppController, CaptureStart, JobDelivery};
+use crate::paste;
 use crate::window_focus::{flush_composition, foreground_window, wait_until_window_hidden};
 use crate::{AppWindow, CaptureOverlay};
 
@@ -19,35 +20,88 @@ struct MonitorEntry {
     overlay: Rc<CaptureOverlay>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CaptureOptions {
+    pub initial_mode: String,
+    pub picker_enabled: bool,
+    pub auto_copy: bool,
+    pub auto_paste: bool,
+    pub keep_hidden_after: bool,
+}
+
 struct CaptureSession {
     entries: Vec<MonitorEntry>,
     finished: bool,
     ui: Weak<AppWindow>,
     controller: AppController,
     was_visible: bool,
-    return_window: Option<isize>,
+    target_window: Option<isize>,
+    options: CaptureOptions,
+    history_window: Option<slint::Weak<crate::HistoryWindow>>,
+    history_was_visible: bool,
 }
 
 thread_local! {
     static ACTIVE_CAPTURE: RefCell<Option<Rc<RefCell<CaptureSession>>>> = const { RefCell::new(None) };
 }
 
-pub fn start_capture(ui: &AppWindow, controller: &AppController) {
+pub fn start_capture_full(
+    ui: &AppWindow,
+    controller: &AppController,
+    history_window: Option<slint::Weak<crate::HistoryWindow>>,
+) {
+    let settings = controller.settings_snapshot();
+    let initial_mode = ui.get_selected_mode().to_string();
+    start_capture_with_options(
+        ui,
+        controller,
+        CaptureOptions {
+            initial_mode,
+            picker_enabled: true,
+            auto_copy: false,
+            auto_paste: false,
+            keep_hidden_after: false,
+        },
+        settings,
+        history_window,
+    );
+}
+
+pub fn start_capture_with_options(
+    ui: &AppWindow,
+    controller: &AppController,
+    options: CaptureOptions,
+    _settings: crate::settings::AppSettings,
+    history_window: Option<slint::Weak<crate::HistoryWindow>>,
+) {
     match controller.begin_capture() {
         CaptureStart::Started => {}
-        CaptureStart::AlreadyCapturing => return,
+        CaptureStart::AlreadyCapturing => {
+            ui.set_status_text("截图选区已经打开，请先完成或取消当前框选".into());
+            return;
+        }
     }
 
+    let target_window = if options.auto_paste {
+        paste::external_foreground_window()
+    } else {
+        foreground_window().filter(|hwnd| !paste::is_own_process_window(*hwnd))
+    };
     let ui_weak = ui.as_weak();
     let controller = controller.clone();
     let was_visible = ui.window().is_visible();
-    let return_window = if was_visible {
-        None
-    } else {
-        foreground_window()
-    };
+    let history_was_visible = history_window
+        .as_ref()
+        .and_then(|weak| weak.upgrade())
+        .is_some_and(|hw| hw.window().is_visible());
+
     if was_visible {
         let _ = ui.hide();
+    }
+    if history_was_visible {
+        if let Some(hw) = history_window.as_ref().and_then(|weak| weak.upgrade()) {
+            let _ = hw.hide();
+        }
     }
 
     thread::Builder::new()
@@ -55,16 +109,32 @@ pub fn start_capture(ui: &AppWindow, controller: &AppController) {
         .spawn(move || {
             if was_visible {
                 wait_until_window_hidden("LocalOCR", Duration::from_millis(250));
-                thread::sleep(Duration::from_millis(360));
+                thread::sleep(Duration::from_millis(320));
                 flush_composition();
+            } else {
+                thread::sleep(Duration::from_millis(120));
             }
             let frames = capture_monitors();
             let _ = ui_weak.upgrade_in_event_loop(move |ui| match frames {
-                Ok(frames) => show_overlays(&ui, &controller, frames, was_visible, return_window),
+                Ok(frames) => show_overlays(
+                    &ui,
+                    &controller,
+                    frames,
+                    was_visible,
+                    target_window,
+                    options,
+                    history_window.clone(),
+                    history_was_visible,
+                ),
                 Err(error) => {
                     controller.end_capture();
                     if was_visible {
-                        let _ = ui.show();
+                        crate::show_main_window(&ui, &controller);
+                    }
+                    if history_was_visible {
+                        if let Some(hw) = history_window.as_ref().and_then(|w| w.upgrade()) {
+                            let _ = hw.show();
+                        }
                     }
                     ui.set_status_text(format!("截屏失败：{error}").into());
                 }
@@ -78,7 +148,10 @@ fn show_overlays(
     controller: &AppController,
     frames: Vec<MonitorFrame>,
     was_visible: bool,
-    return_window: Option<isize>,
+    target_window: Option<isize>,
+    options: CaptureOptions,
+    history_window: Option<slint::Weak<crate::HistoryWindow>>,
+    history_was_visible: bool,
 ) {
     let session = Rc::new(RefCell::new(CaptureSession {
         entries: Vec::with_capacity(frames.len()),
@@ -86,7 +159,10 @@ fn show_overlays(
         ui: ui.as_weak(),
         controller: controller.clone(),
         was_visible,
-        return_window,
+        target_window,
+        options: options.clone(),
+        history_window: history_window.clone(),
+        history_was_visible,
     }));
 
     for frame in frames {
@@ -102,6 +178,16 @@ fn show_overlays(
         overlay.set_frame_image(display_image);
         overlay.set_monitor_name(frame.name.clone().into());
         overlay.set_pixel_scale(frame.scale_factor);
+        overlay.set_chosen_mode(options.initial_mode.clone().into());
+        overlay.set_picker_enabled(options.picker_enabled);
+        overlay.set_capture_hint(
+            if options.picker_enabled {
+                "拖拽松开识别 · 1-5 切换引擎 · 右键或 Esc 取消"
+            } else {
+                "快速文字识别：松开即复制，不弹主窗口 · Esc 取消"
+            }
+            .into(),
+        );
         overlay
             .window()
             .set_position(PhysicalPosition::new(frame.x, frame.y));
@@ -158,7 +244,17 @@ fn show_overlays(
     } else {
         controller.end_capture();
         if was_visible {
-            let _ = ui.show();
+            crate::show_main_window(ui, controller);
+        }
+        if history_was_visible {
+            if let Some(hw) = session
+                .borrow()
+                .history_window
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            {
+                let _ = hw.show();
+            }
         }
         ui.set_status_text("无法创建截图选区".into());
     }
@@ -208,7 +304,7 @@ fn finalize_capture(
     crop: Option<RgbaImage>,
     monitor_name: String,
 ) {
-    let (entries, ui, controller, was_visible, return_window) = {
+    let (entries, ui, controller, was_visible, target_window, options, chosen_mode, hw_to_restore) = {
         let mut session_ref = session.borrow_mut();
         if session_ref.finished {
             return;
@@ -217,12 +313,23 @@ fn finalize_capture(
         for entry in &session_ref.entries {
             let _ = entry.overlay.hide();
         }
+        let chosen_mode = session_ref
+            .entries
+            .first()
+            .map(|entry| entry.overlay.get_chosen_mode().to_string())
+            .unwrap_or_else(|| session_ref.options.initial_mode.clone());
         (
             std::mem::take(&mut session_ref.entries),
             session_ref.ui.clone(),
             session_ref.controller.clone(),
             session_ref.was_visible,
-            session_ref.return_window,
+            session_ref.target_window,
+            session_ref.options.clone(),
+            chosen_mode,
+            session_ref
+                .history_was_visible
+                .then(|| session_ref.history_window.clone())
+                .flatten(),
         )
     };
 
@@ -241,37 +348,55 @@ fn finalize_capture(
     let Some(ui) = ui.upgrade() else {
         return;
     };
+
     match crop {
         Some(image) => {
-            let mode = localocr_core::RecognitionMode::from_key(ui.get_selected_mode().as_str())
+            let mode = localocr_core::RecognitionMode::from_key(&chosen_mode)
                 .unwrap_or(localocr_core::RecognitionMode::Text);
-            let quick_copy = mode == localocr_core::RecognitionMode::Text
-                && !was_visible
-                && controller.text_quick_copy_enabled();
-            let quick_return = mode != localocr_core::RecognitionMode::Text
-                && !was_visible
-                && controller.quick_return_enabled();
-            let keep_hidden = quick_copy || quick_return;
-            let return_window = return_window.filter(|_| keep_hidden);
+            let config = localocr_core::AppConfig::from_env();
+            let readiness = crate::preflight::check_mode(mode, &config);
+            if !readiness.ready {
+                if was_visible || !options.keep_hidden_after {
+                    crate::show_main_window(&ui, &controller);
+                }
+                ui.set_status_text(format!("无法开始识别：{}", readiness.message).into());
+                controller.notify_public(&format!("{}依赖未就绪，请打开模型中心", mode.label()));
+                return;
+            }
+            let keep_hidden = options.keep_hidden_after;
+            let auto_copy = options.auto_copy || options.auto_paste;
+            let auto_paste = options.auto_paste;
+            let return_target = if auto_paste { target_window } else { None };
             if !keep_hidden {
-                let _ = ui.show();
+                crate::show_main_window(&ui, &controller);
             }
             let display_name = if monitor_name.is_empty() {
                 "屏幕截图".to_string()
             } else {
                 format!("截图 · {monitor_name}")
             };
-            controller.submit_image_with_return(
+            controller.submit_with_delivery(
                 mode,
                 image,
                 &display_name,
-                return_window,
-                quick_copy,
+                JobDelivery {
+                    auto_copy,
+                    auto_paste,
+                    target_window: return_target,
+                    keep_window_hidden: keep_hidden,
+                    history_image: true,
+                    history_id: None,
+                },
             );
         }
         None => {
             if was_visible {
-                let _ = ui.show();
+                crate::show_main_window(&ui, &controller);
+            }
+            if let Some(hw) = hw_to_restore.and_then(|w| w.upgrade()) {
+                if !was_visible {
+                    let _ = hw.show();
+                }
             }
             ui.set_status_text("已取消截屏".into());
         }

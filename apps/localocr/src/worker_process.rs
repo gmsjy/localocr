@@ -57,6 +57,7 @@ enum CommandMessage {
     Cancel { id: String },
     Reconfigure,
     Shutdown(Option<Sender<()>>),
+    Warmup(Option<Sender<Result<(), WorkerFailure>>>),
 }
 
 enum StreamItem {
@@ -67,7 +68,6 @@ enum StreamItem {
 #[derive(Clone)]
 pub struct WorkerHandle {
     sender: Sender<CommandMessage>,
-    next_id: Arc<AtomicU64>,
     settings: Arc<WorkerSettings>,
 }
 
@@ -98,11 +98,7 @@ impl WorkerHandle {
             .spawn(move || manager_loop(receiver, supervisor_settings))
             .expect("failed to spawn worker supervisor");
 
-        Self {
-            sender,
-            next_id: Arc::new(AtomicU64::new(1)),
-            settings,
-        }
+        Self { sender, settings }
     }
 
     pub fn update_runtime(&self, tuning: WorkerTuning) {
@@ -120,6 +116,7 @@ impl WorkerHandle {
 
     pub fn submit<F, P, Q>(
         &self,
+        job_id: String,
         mode: RecognitionMode,
         image_path: PathBuf,
         on_progress: P,
@@ -131,19 +128,15 @@ impl WorkerHandle {
         P: Fn(ProgressInfo) + Send + 'static,
         Q: Fn(&str) + Send + 'static,
     {
-        let id = format!(
-            "job-{}-{}",
-            std::process::id(),
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        );
-        let job = JobSpec {
-            id: id.clone(),
+        let id = job_id;
+        let job = build_job(
+            id.clone(),
             mode,
             image_path,
-            on_progress: Box::new(on_progress),
-            on_partial: Box::new(on_partial),
-            completion: Box::new(completion),
-        };
+            on_progress,
+            on_partial,
+            completion,
+        );
         if let Err(error) = self.sender.send(CommandMessage::Submit(job)) {
             if let CommandMessage::Submit(job) = error.0 {
                 (job.completion)(Err(WorkerFailure::new(
@@ -163,6 +156,21 @@ impl WorkerHandle {
 
     pub fn shutdown(&self) {
         let _ = self.sender.send(CommandMessage::Shutdown(None));
+    }
+
+    pub fn warmup_blocking(&self, timeout: Duration) -> Result<(), WorkerFailure> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.sender
+            .send(CommandMessage::Warmup(Some(reply_tx)))
+            .map_err(|_| {
+                WorkerFailure::new(
+                    WorkerErrorCode::EngineUnavailable,
+                    "Worker supervisor is not running",
+                )
+            })?;
+        reply_rx
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerFailure::new(WorkerErrorCode::Timeout, "Worker warmup timed out"))?
     }
 
     pub fn shutdown_blocking(&self, timeout: Duration) {
@@ -205,11 +213,22 @@ impl Drop for ChildSession {
 fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSettings>) {
     let mut session: Option<ChildSession> = None;
     let mut active: Option<JobSpec> = None;
+    let mut warmup_waiters: Vec<(String, Option<Sender<Result<(), WorkerFailure>>>)> = Vec::new();
+    let mut queued_warmups: VecDeque<Option<Sender<Result<(), WorkerFailure>>>> = VecDeque::new();
     let mut pending: VecDeque<JobSpec> = VecDeque::new();
     let mut cancel_deadline: Option<Instant> = None;
     let mut restart_after_job = false;
 
     loop {
+        while active.is_none() {
+            let Some(reply) = queued_warmups.pop_front() else {
+                break;
+            };
+            if !dispatch_warmup(&mut session, &settings, &mut warmup_waiters, reply) {
+                session = None;
+            }
+        }
+
         if active.is_none() {
             if let Some(job) = pending.pop_front() {
                 match ensure_session(&mut session, &settings) {
@@ -237,12 +256,22 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
                 continue;
             }
 
-            poll_idle_session(&mut session);
+            poll_idle_session(&mut session, &mut warmup_waiters);
             match receiver.recv_timeout(Duration::from_millis(250)) {
                 Ok(CommandMessage::Submit(job)) => pending.push_back(job),
                 Ok(CommandMessage::Cancel { id }) => cancel_pending(&mut pending, &id),
-                Ok(CommandMessage::Reconfigure) => shutdown_session(session.as_mut()),
+                Ok(CommandMessage::Reconfigure) => {
+                    fail_warmup_waiters(&mut warmup_waiters, "Worker reconfigured");
+                    shutdown_session(session.as_mut())
+                }
+                Ok(CommandMessage::Warmup(reply)) => {
+                    queued_warmups.push_back(reply);
+                }
                 Ok(CommandMessage::Shutdown(ack)) => {
+                    fail_warmup_waiters(&mut warmup_waiters, "Worker shutting down");
+                    for reply in queued_warmups.drain(..).flatten() {
+                        let _ = reply.send(Err(WorkerFailure::cancelled()));
+                    }
                     shutdown_session(session.as_mut());
                     if let Some(ack) = ack {
                         let _ = ack.send(());
@@ -259,19 +288,48 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
         while let Ok(command) = receiver.try_recv() {
             match command {
                 CommandMessage::Submit(job) => pending.push_back(job),
+                CommandMessage::Warmup(reply) => {
+                    queued_warmups.push_back(reply);
+                }
                 CommandMessage::Cancel { id } => {
                     let active_matches = active.as_ref().is_some_and(|job| job.id == id);
                     if active_matches {
-                        if let Some(session) = session.as_mut() {
-                            let _ = send_request(session, &WorkerRequest::Cancel { id });
+                        let send_failed = match session.as_mut() {
+                            Some(child_session) => send_request(
+                                child_session,
+                                &WorkerRequest::Cancel { id: id.clone() },
+                            )
+                            .is_err(),
+                            None => true,
+                        };
+                        if send_failed {
+                            if let Some(job) = active.take() {
+                                (job.completion)(Err(WorkerFailure::cancelled()));
+                            }
+                            session = None;
+                            cancel_deadline = None;
+                            restart_after_job = false;
+                        } else if cancel_deadline.is_none() {
+                            cancel_deadline = Some(Instant::now() + Duration::from_secs(3));
                         }
-                        cancel_deadline = Some(Instant::now() + Duration::from_secs(3));
+                        if session.is_none() {
+                            for job in pending.drain(..) {
+                                (job.completion)(Err(WorkerFailure::cancelled()));
+                            }
+                        }
                     } else {
                         cancel_pending(&mut pending, &id);
                     }
                 }
-                CommandMessage::Reconfigure => restart_after_job = true,
+                CommandMessage::Reconfigure => {
+                    restart_after_job = true;
+                    fail_warmup_waiters(&mut warmup_waiters, "Worker reconfigured");
+                }
                 CommandMessage::Shutdown(ack) => {
+                    fail_warmup_waiters(&mut warmup_waiters, "Worker shutting down");
+                    for reply in queued_warmups.drain(..).flatten() {
+                        let _ = reply.send(Err(WorkerFailure::cancelled()));
+                    }
                     if let Some(job) = active.take() {
                         (job.completion)(Err(WorkerFailure::cancelled()));
                     }
@@ -292,6 +350,7 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
         }
 
         if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            fail_warmup_waiters(&mut warmup_waiters, "Worker cancelled");
             if let Some(job) = active.take() {
                 (job.completion)(Err(WorkerFailure::cancelled()));
             }
@@ -308,6 +367,7 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
                     "Worker process is not available",
                 )));
             }
+            fail_warmup_waiters(&mut warmup_waiters, "Worker process is not available");
             continue;
         };
 
@@ -346,6 +406,7 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
                     }
                     cancel_deadline = None;
                     if restart_after_job {
+                        fail_warmup_waiters(&mut warmup_waiters, "Worker restarting");
                         shutdown_session(session.as_mut());
                         restart_after_job = false;
                     }
@@ -357,19 +418,35 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
                 message,
                 retryable: _,
             }) => {
-                if active.as_ref().is_some_and(|job| job.id == id) {
+                if let Some(index) = warmup_waiters.iter().position(|(wid, _)| *wid == id) {
+                    let (_, reply) = warmup_waiters.remove(index);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(WorkerFailure { code, message }));
+                    }
+                    cancel_deadline = None;
+                } else if active.as_ref().is_some_and(|job| job.id == id) {
                     if let Some(job) = active.take() {
                         (job.completion)(Err(WorkerFailure { code, message }));
                     }
                     cancel_deadline = None;
                     if restart_after_job {
+                        fail_warmup_waiters(&mut warmup_waiters, "Worker restarting");
                         shutdown_session(session.as_mut());
                         restart_after_job = false;
                     }
                 }
             }
+            StreamItem::Event(WorkerEvent::WarmedUp { id }) => {
+                if let Some(index) = warmup_waiters.iter().position(|(wid, _)| *wid == id) {
+                    let (_, reply) = warmup_waiters.remove(index);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+            }
             StreamItem::Event(WorkerEvent::Hello { .. }) => {}
             StreamItem::Fatal(message) => {
+                fail_warmup_waiters(&mut warmup_waiters, &message);
                 if let Some(job) = active.take() {
                     (job.completion)(Err(WorkerFailure::new(
                         WorkerErrorCode::EngineUnavailable,
@@ -383,8 +460,90 @@ fn manager_loop(receiver: mpsc::Receiver<CommandMessage>, settings: Arc<WorkerSe
         }
     }
 
+    fail_warmup_waiters(&mut warmup_waiters, "Worker supervisor exited");
+    for reply in queued_warmups.drain(..).flatten() {
+        let _ = reply.send(Err(WorkerFailure::cancelled()));
+    }
+
     for job in pending.drain(..) {
         (job.completion)(Err(WorkerFailure::cancelled()));
+    }
+}
+
+fn dispatch_warmup(
+    session: &mut Option<ChildSession>,
+    settings: &WorkerSettings,
+    warmup_waiters: &mut Vec<(String, Option<Sender<Result<(), WorkerFailure>>>)>,
+    reply: Option<Sender<Result<(), WorkerFailure>>>,
+) -> bool {
+    if ensure_session(session, settings).is_err() {
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(WorkerFailure::new(
+                WorkerErrorCode::EngineUnavailable,
+                "Failed to start worker for warmup",
+            )));
+        }
+        return false;
+    }
+    let id = format!(
+        "__warmup-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+    );
+    let sent = send_request(
+        session.as_mut().expect("session was just created"),
+        &WorkerRequest::Warmup { id: id.clone() },
+    );
+    match sent {
+        Ok(()) => {
+            warmup_waiters.push((id, reply));
+            true
+        }
+        Err(failure) => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(failure));
+            }
+            false
+        }
+    }
+}
+
+fn fail_warmup_waiters(
+    warmup_waiters: &mut Vec<(String, Option<Sender<Result<(), WorkerFailure>>>)>,
+    message: &str,
+) {
+    for (_, reply) in warmup_waiters.drain(..) {
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(WorkerFailure::new(
+                WorkerErrorCode::EngineUnavailable,
+                message,
+            )));
+        }
+    }
+}
+
+fn build_job<F, P, Q>(
+    id: String,
+    mode: RecognitionMode,
+    image_path: PathBuf,
+    on_progress: P,
+    on_partial: Q,
+    completion: F,
+) -> JobSpec
+where
+    F: FnOnce(Result<RecognitionResult, WorkerFailure>) + Send + 'static,
+    P: Fn(ProgressInfo) + Send + 'static,
+    Q: Fn(&str) + Send + 'static,
+{
+    JobSpec {
+        id,
+        mode,
+        image_path,
+        on_progress: Box::new(on_progress),
+        on_partial: Box::new(on_partial),
+        completion: Box::new(completion),
     }
 }
 
@@ -622,18 +781,49 @@ fn cancel_pending(pending: &mut VecDeque<JobSpec>, id: &str) {
     }
 }
 
-fn poll_idle_session(session: &mut Option<ChildSession>) {
+fn poll_idle_session(
+    session: &mut Option<ChildSession>,
+    warmup_waiters: &mut Vec<(String, Option<Sender<Result<(), WorkerFailure>>>)>,
+) {
     let Some(current) = session.as_mut() else {
         return;
     };
     if let Ok(Some(_)) = current.child.try_wait() {
+        fail_warmup_waiters(warmup_waiters, "Worker process exited");
         *session = None;
         return;
     }
     while let Ok(item) = current.events.try_recv() {
-        if matches!(item, StreamItem::Fatal(_)) {
-            *session = None;
-            return;
+        match item {
+            StreamItem::Event(WorkerEvent::WarmedUp { id }) => {
+                complete_warmup(warmup_waiters, &id, Ok(()));
+            }
+            StreamItem::Event(WorkerEvent::Error {
+                id, code, message, ..
+            }) => {
+                if warmup_waiters.iter().any(|(wid, _)| *wid == id) {
+                    complete_warmup(warmup_waiters, &id, Err(WorkerFailure { code, message }));
+                }
+            }
+            StreamItem::Fatal(message) => {
+                fail_warmup_waiters(warmup_waiters, &message);
+                *session = None;
+                return;
+            }
+            StreamItem::Event(_) => {}
+        }
+    }
+}
+
+fn complete_warmup(
+    warmup_waiters: &mut Vec<(String, Option<Sender<Result<(), WorkerFailure>>>)>,
+    id: &str,
+    result: Result<(), WorkerFailure>,
+) {
+    if let Some(index) = warmup_waiters.iter().position(|(wid, _)| wid == id) {
+        let (_, reply) = warmup_waiters.remove(index);
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
         }
     }
 }
@@ -650,5 +840,21 @@ fn shutdown_session(session: Option<&mut ChildSession>) {
         }
         let _ = session.child.kill();
         let _ = session.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn job_spec_keeps_the_caller_supplied_id() {
+        let job = super::build_job(
+            "ui-123".to_string(),
+            localocr_core::RecognitionMode::Text,
+            std::path::PathBuf::from("sample.png"),
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(job.id, "ui-123");
     }
 }

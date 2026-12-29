@@ -45,6 +45,10 @@ impl TextDetector {
         })
     }
 
+    pub(crate) fn set_input_limits(&mut self, input_limits: crate::config::DetInputLimits) {
+        self.cfg.input_limits = input_limits;
+    }
+
     pub(crate) fn detect_timed(
         &mut self,
         img: &image::RgbImage,

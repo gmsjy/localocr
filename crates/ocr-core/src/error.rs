@@ -36,6 +36,9 @@ pub enum OcrError {
     #[error("local VLM returned HTTP {status}: {body}")]
     VlmHttp { status: u16, body: String },
 
+    #[error("local VLM timed out: {0}")]
+    Timeout(String),
+
     #[error("invalid response from local VLM: {0}")]
     VlmResponse(String),
 }

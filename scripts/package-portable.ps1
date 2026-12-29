@@ -1,13 +1,14 @@
-param(
+﻿param(
     [string]$Version = "0.1.0",
-    [string]$PortableRoot = (Join-Path $PSScriptRoot "..\dist\LocalOCR-Portable")
+    [string]$PortableRoot = (Join-Path $PSScriptRoot "..\dist\LocalOCR-Portable"),
+    [string]$ReleaseDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $scriptRoot = (Resolve-Path $PSScriptRoot).Path
 $root = (Resolve-Path (Join-Path $scriptRoot "..")).Path
-$releaseDir = Join-Path $root "target\release"
+$releaseDir = if ($ReleaseDir) { $ReleaseDir } else { Join-Path $root "target\release" }
 $sourceModels = if ($env:LOCALOCR_MODEL_DIR) { $env:LOCALOCR_MODEL_DIR } else { Join-Path $env:LOCALAPPDATA "LocalOCR\models" }
 $sourceRuntimes = if ($env:LOCALOCR_RUNTIME_DIR) { $env:LOCALOCR_RUNTIME_DIR } else { Join-Path $env:LOCALAPPDATA "LocalOCR\runtimes" }
 
@@ -49,19 +50,37 @@ Copy-Item -LiteralPath (Join-Path $root "crates\rapidocr-core\LICENSE") -Destina
 
 $directMl = Join-Path $releaseDir "DirectML.dll"
 if (-not (Test-Path -LiteralPath $directMl)) {
-    throw "Missing DirectML.dll in $releaseDir. Rebuild the release profile."
+    throw "Missing DirectML.dll in $releaseDir. ONNX Runtime on Windows requires DirectML.dll beside the executables."
 }
 Copy-Item -LiteralPath $directMl -Destination (Join-Path $portableRoot "DirectML.dll") -Force
 
 $modelsDir = Join-Path $portableRoot "models"
 $runtimesDir = Join-Path $portableRoot "runtimes"
 $configDir = Join-Path $portableRoot "config"
-New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+New-Item -ItemType Directory -Force -Path $modelsDir, $runtimesDir, $configDir | Out-Null
 
-Copy-Item -LiteralPath $sourceModels -Destination $modelsDir -Recurse -Force
-Copy-Item -LiteralPath $sourceRuntimes -Destination $runtimesDir -Recurse -Force
+$portablePrefix = $portableRoot + '\'
+foreach ($pair in @(@{ Source = $sourceModels; Target = $modelsDir; Name = 'models' }, @{ Source = $sourceRuntimes; Target = $runtimesDir; Name = 'runtimes' })) {
+    $nested = Join-Path $pair.Target $pair.Name
+    $fullNested = [IO.Path]::GetFullPath($nested)
+    if ((Test-Path -LiteralPath $nested) -and $fullNested.StartsWith($portablePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $nested -Recurse -Force
+    }
+    $resolvedSource = [IO.Path]::GetFullPath($pair.Source).TrimEnd('\')
+    $resolvedTarget = [IO.Path]::GetFullPath($pair.Target).TrimEnd('\')
+    if (-not ($resolvedSource.StartsWith($resolvedTarget + '\', [StringComparison]::OrdinalIgnoreCase))) {
+        Copy-Item -Path (Join-Path $pair.Source '*') -Destination $pair.Target -Recurse -Force
+    }
+}
 
 $launcher = Join-Path $portableRoot "启动 LocalOCR.bat"
+$launcherFull = [IO.Path]::GetFullPath($launcher)
+foreach ($existingBat in Get-ChildItem -LiteralPath $portableRoot -Filter "*.bat" -File -Force) {
+    $existingFull = [IO.Path]::GetFullPath($existingBat.FullName)
+    if ($existingFull.StartsWith($portablePrefix, [StringComparison]::OrdinalIgnoreCase) -and $existingFull -ne $launcherFull) {
+        Remove-Item -LiteralPath $existingFull -Force
+    }
+}
 $launcherContent = @"
 @echo off
 setlocal
@@ -81,21 +100,25 @@ $readme = Join-Path $portableRoot "PORTABLE.txt"
 $readmeContent = @"
 LocalOCR $Version portable Windows x64 bundle
 
-Run: 启动 LocalOCR.bat
+Run options:
+- Double-click LocalOCR.exe directly, or run 启动 LocalOCR.bat.
+  Both automatically use this folder's config\, models\, and runtimes\.
+- Windows startup is off by default. If you enable "开机自启" in Settings,
+  startup entries also read config and models from this folder automatically.
 
 This bundle contains:
 - LocalOCR UI, worker, and CLI
 - PP-OCRv6 Small text model
 - PP-DocLayoutV3 layout model
 - PaddleOCR-VL 1.8 GGUF model and mmproj
-- llama.cpp CPU runtime
+- llama.cpp CPU runtime (and Vulkan runtime when present in the source runtimes folder)
 
-Do not run LocalOCR.exe directly unless you set LOCALOCR_MODEL_DIR,
-LOCALOCR_RUNTIME_DIR, LOCALAPPDATA, and APPDATA yourself.
+Keep PORTABLE.txt together with LocalOCR.exe so portable mode stays enabled.
+Do not copy LocalOCR.exe out of this folder by itself.
 
-All config, model, runtime, and temporary recognition data remain under this
-portable directory or the Windows temp directory. No account, telemetry, or
-cloud OCR service is used.
+All config and model/runtime files stay under this portable directory (job
+temporary images are written to the Windows temp directory and cleaned up).
+No account, telemetry, or cloud OCR service is used.
 "@
 Set-Content -LiteralPath $readme -Value $readmeContent -Encoding UTF8
 

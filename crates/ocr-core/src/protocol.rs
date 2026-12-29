@@ -21,6 +21,9 @@ pub enum WorkerRequest {
     Cancel {
         id: String,
     },
+    Warmup {
+        id: String,
+    },
     Shutdown,
 }
 
@@ -111,6 +114,9 @@ pub enum WorkerEvent {
     Result {
         id: String,
         document: RecognitionResult,
+    },
+    WarmedUp {
+        id: String,
     },
     Error {
         id: String,

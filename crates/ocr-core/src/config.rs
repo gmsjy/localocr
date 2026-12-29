@@ -10,6 +10,7 @@ pub struct AppConfig {
     pub text_threads: usize,
     pub text_det_max_side: u32,
     pub text_det_max_pixels: u64,
+    pub text_det_adaptive: bool,
     pub text_execution_provider: TextExecutionProvider,
     pub vlm: VlmConfig,
 }
@@ -32,12 +33,17 @@ impl AppConfig {
                 .unwrap_or_else(default_text_threads),
             text_det_max_side: normalize_text_det_side(env_parse(
                 "LOCALOCR_TEXT_DET_MAX_SIDE",
-                1600,
+                1280,
             )),
             text_det_max_pixels: normalize_text_det_pixels(env_parse(
                 "LOCALOCR_TEXT_DET_MAX_PIXELS",
-                1_500_000,
+                1_400_000,
             )),
+            text_det_adaptive: env::var_os("LOCALOCR_TEXT_DET_MAX_SIDE").is_none()
+                && env::var_os("LOCALOCR_TEXT_DET_MAX_PIXELS").is_none()
+                && env::var("LOCALOCR_TEXT_DET_ADAPTIVE")
+                    .map(|v| v != "0")
+                    .unwrap_or(true),
             text_execution_provider: parse_text_execution_provider(
                 &env::var("LOCALOCR_TEXT_EP").unwrap_or_default(),
             ),
@@ -57,6 +63,26 @@ fn default_text_threads() -> usize {
     std::thread::available_parallelism()
         .map(|count| count.get().clamp(1, 4))
         .unwrap_or(2)
+}
+
+pub fn adaptive_text_det_limits(width: u32, height: u32) -> (u32, u64) {
+    let (longest, shortest) = (width.max(height), width.min(height));
+    if longest == 0 || shortest == 0 {
+        return (1280, 1_400_000);
+    }
+    if shortest < 160 && longest <= 900 {
+        return (640, 409_600);
+    }
+    if shortest < 480 && longest < 900 {
+        return (640, 409_600);
+    }
+    if shortest < 480 {
+        return (736, 541_696);
+    }
+    if u64::from(width) * u64::from(height) <= 700_000 && longest <= 960 {
+        return (960, 921_600);
+    }
+    (1280, 1_400_000)
 }
 
 fn normalize_text_det_side(value: u32) -> u32 {
@@ -213,8 +239,8 @@ fn default_models_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        TextExecutionProvider, VlmConfig, default_text_threads, normalize_text_det_pixels,
-        normalize_text_det_side, parse_text_execution_provider,
+        TextExecutionProvider, VlmConfig, adaptive_text_det_limits, default_text_threads,
+        normalize_text_det_pixels, normalize_text_det_side, parse_text_execution_provider,
     };
     use crate::RecognitionMode;
 
@@ -257,6 +283,12 @@ mod tests {
         assert_eq!(normalize_text_det_side(9000), 4096);
         assert_eq!(normalize_text_det_pixels(10), 160_000);
         assert_eq!(normalize_text_det_pixels(99_000_000), 16_777_216);
+        assert_eq!(adaptive_text_det_limits(1200, 220), (736, 541696));
+        assert_eq!(adaptive_text_det_limits(362, 78), (640, 409600));
+        assert_eq!(adaptive_text_det_limits(323, 430), (640, 409600));
+        assert_eq!(adaptive_text_det_limits(800, 600), (960, 921600));
+        assert_eq!(adaptive_text_det_limits(1080, 1440), (1280, 1400000));
+        assert_eq!(adaptive_text_det_limits(0, 0), (1280, 1400000));
     }
 
     #[test]

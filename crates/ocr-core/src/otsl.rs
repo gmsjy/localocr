@@ -391,6 +391,50 @@ pub fn table_to_tsv(table: &Table) -> String {
     table_to_csv(table, '\t')
 }
 
+/// HTML fragment tailored for Windows CF_HTML clipboard payloads (Excel / Word).
+/// Uses inline borders and header background so styling survives without external CSS.
+pub fn table_to_clipboard_html(table: &Table) -> String {
+    let mut output = String::from(
+        "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse;border:1px solid #808080;font-family:Calibri,'Microsoft YaHei',sans-serif;font-size:11pt;\">",
+    );
+    for row in 0..table.rows {
+        output.push_str("<tr>");
+        let mut cells = table
+            .cells
+            .iter()
+            .filter(|cell| cell.row == row)
+            .collect::<Vec<_>>();
+        cells.sort_by_key(|cell| cell.col);
+        for cell in cells {
+            let tag = if cell.header { "th" } else { "td" };
+            output.push('<');
+            output.push_str(tag);
+            if cell.rowspan > 1 {
+                output.push_str(&format!(" rowspan=\"{}\"", cell.rowspan));
+            }
+            if cell.colspan > 1 {
+                output.push_str(&format!(" colspan=\"{}\"", cell.colspan));
+            }
+            let bg = if cell.header {
+                "background-color:#F2F4F7;font-weight:bold;"
+            } else {
+                ""
+            };
+            output.push_str(&format!(
+                " style=\"border:1px solid #808080;padding:4px 8px;mso-border-alt:solid #808080 .5pt;{bg}\""
+            ));
+            output.push('>');
+            output.push_str(&escape_html(&cell.text).replace('\n', "<br>"));
+            output.push_str("</");
+            output.push_str(tag);
+            output.push('>');
+        }
+        output.push_str("</tr>");
+    }
+    output.push_str("</table>");
+    output
+}
+
 fn escape_html(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     for character in text.chars() {

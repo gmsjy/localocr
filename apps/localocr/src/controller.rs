@@ -9,12 +9,14 @@ use image::{DynamicImage, RgbaImage};
 use localocr_core::RecognitionMode;
 use localocr_core::RecognitionResult;
 use localocr_core::protocol::{ProgressInfo, ProgressStage, WorkerErrorCode};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Weak};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer, Weak};
 
+use crate::copy_formats::{table_payload_from_document, table_payload_from_text};
+use crate::history::{HistoryStore, NewHistoryEntry};
 use crate::notification;
+use crate::paste;
 use crate::preview_controller::PreviewController;
 use crate::settings::AppSettings;
-use crate::window_focus::activate_window;
 use crate::worker_process::{WorkerFailure, WorkerHandle};
 use crate::{AppWindow, apply_result_text, error_message, mode_label, prepare_result_text};
 
@@ -33,11 +35,35 @@ struct ControllerState {
     capturing: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct JobDelivery {
+    pub auto_copy: bool,
+    pub auto_paste: bool,
+    pub target_window: Option<isize>,
+    pub keep_window_hidden: bool,
+    pub history_image: bool,
+    pub history_id: Option<String>,
+}
+
+impl JobDelivery {
+    pub fn foreground_defaults(mode: RecognitionMode) -> Self {
+        Self {
+            auto_copy: false,
+            auto_paste: false,
+            target_window: None,
+            keep_window_hidden: false,
+            history_image: mode != RecognitionMode::Text,
+            history_id: None,
+        }
+    }
+}
+
 struct ActiveJob {
     id: String,
     _resources: Arc<JobResources>,
-    return_window: Option<isize>,
-    quick_copy: bool,
+    history_image: Option<RgbaImage>,
+    delivery: JobDelivery,
+    cancelling: bool,
 }
 
 struct QueuedJob {
@@ -47,8 +73,8 @@ struct QueuedJob {
     input_path: PathBuf,
     resources: Arc<JobResources>,
     thumbnail_source: Option<RgbaImage>,
-    return_window: Option<isize>,
-    quick_copy: bool,
+    history_image: Option<RgbaImage>,
+    delivery: JobDelivery,
 }
 
 struct JobResources {
@@ -73,6 +99,8 @@ pub struct AppController {
     settings: Arc<RwLock<AppSettings>>,
     preview: PreviewController,
     state: Arc<Mutex<ControllerState>>,
+    history: Arc<HistoryStore>,
+    history_listeners: Arc<Mutex<Vec<Box<dyn Fn() + Send + 'static>>>>,
 }
 
 impl AppController {
@@ -81,6 +109,7 @@ impl AppController {
         worker: WorkerHandle,
         settings: Arc<RwLock<AppSettings>>,
         preview: PreviewController,
+        history: Arc<HistoryStore>,
     ) -> Self {
         Self {
             ui,
@@ -98,14 +127,66 @@ impl AppController {
                 deferred_preview: None,
                 capturing: false,
             })),
+            history,
+            history_listeners: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    fn quiet_feedback(&self) -> bool {
+    pub fn settings_snapshot(&self) -> AppSettings {
         self.settings
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .quiet_feedback
+            .clone()
+    }
+
+    pub fn notify_public(&self, text: &str) {
+        self.notify(text);
+    }
+
+    pub fn on_history_changed<F>(&self, callback: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        self.history_listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Box::new(callback));
+    }
+
+    pub fn notify_history_changed(&self) {
+        let listeners = self
+            .history_listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for listener in listeners.iter() {
+            listener();
+        }
+    }
+
+    pub fn add_clipboard_history(&self, text: String) {
+        let (paused, limit) = self
+            .settings
+            .read()
+            .map(|s| (s.history_paused, s.history_limit))
+            .unwrap_or((false, 200));
+        if paused {
+            return;
+        }
+        let added = self.history.add(
+            NewHistoryEntry {
+                text,
+                table_html: None,
+                mode_key: "clipboard".into(),
+                mode_label: "剪贴板文字".into(),
+                engine: "外部复制".into(),
+                is_ocr: false,
+                image: None,
+            },
+            limit,
+        );
+        if added.is_some() {
+            self.notify_history_changed();
+        }
     }
 
     fn notify(&self, text: &str) {
@@ -150,30 +231,102 @@ impl AppController {
 
         self.remember_input(&ui, &image, &display_name);
         let resources = Arc::new(JobResources { job_dir });
-        self.enqueue_job(
-            ui,
+        self.enqueue_job(QueuedJob {
+            id: job_id,
             mode,
             display_name,
-            job_id,
             input_path,
             resources,
-            Some(image),
-            None,
-            false,
+            thumbnail_source: Some(image),
+            history_image: None,
+            delivery: JobDelivery {
+                history_image: false,
+                ..JobDelivery::foreground_defaults(mode)
+            },
+        });
+    }
+
+    pub fn record_manual_copy(&self, text: &str) {
+        let (paused, limit) = self
+            .settings
+            .read()
+            .map(|s| (s.history_paused, s.history_limit))
+            .unwrap_or((false, 200));
+        if paused || text.trim().is_empty() {
+            return;
+        }
+        let (image, mode_key, mode_label) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let key = state
+                .last_result
+                .as_ref()
+                .map(|result| result.mode.key().to_string())
+                .unwrap_or_else(|| "text".to_string());
+            let label = RecognitionMode::from_key(&key)
+                .map(mode_label)
+                .unwrap_or("文字识别")
+                .to_string();
+            (state.last_image.clone(), key, label)
+        };
+        self.history.add(
+            NewHistoryEntry {
+                text: text.to_string(),
+                table_html: table_payload_from_text(text).map(|p| p.html_fragment),
+                mode_key,
+                mode_label,
+                engine: "手动复制".into(),
+                is_ocr: true,
+                image,
+            },
+            limit,
         );
+        self.notify_history_changed();
+    }
+
+    /// Returns (html_fragment, tsv) from the latest structured result, honoring edits made in the result box.
+    pub fn latest_table_payload(
+        &self,
+        current_text: &str,
+    ) -> Option<crate::copy_formats::TablePayload> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(result) = state.last_result.as_ref() {
+            let doc = if state.rendered_text.as_deref() == Some(current_text) {
+                result.document.clone()
+            } else {
+                localocr_core::RecognitionDocument::from_edited_text(
+                    result.mode,
+                    &result.document,
+                    current_text,
+                )
+            };
+            if let Some(payload) = table_payload_from_document(&doc) {
+                return Some(payload);
+            }
+        }
+        drop(state);
+        table_payload_from_text(current_text)
     }
 
     pub fn submit_image(&self, mode: RecognitionMode, image: RgbaImage, display_name: &str) {
-        self.submit_image_with_return(mode, image, display_name, None, false);
+        let delivery = JobDelivery {
+            history_image: true,
+            ..JobDelivery::foreground_defaults(mode)
+        };
+        self.submit_with_delivery(mode, image, display_name, delivery);
     }
 
-    pub fn submit_image_with_return(
+    pub fn submit_with_delivery(
         &self,
         mode: RecognitionMode,
         image: RgbaImage,
         display_name: &str,
-        return_window: Option<isize>,
-        quick_copy: bool,
+        delivery: JobDelivery,
     ) {
         let Some(ui) = self.ui.upgrade() else {
             return;
@@ -189,17 +342,63 @@ impl AppController {
 
         self.remember_input(&ui, &image, display_name);
         let resources = Arc::new(JobResources { job_dir });
-        self.enqueue_job(
-            ui,
+        let history_image = delivery.history_image.then(|| image.clone());
+        self.enqueue_job(QueuedJob {
+            id: job_id,
             mode,
-            display_name.to_string(),
-            job_id,
+            display_name: display_name.to_string(),
             input_path,
             resources,
-            Some(image),
-            return_window,
-            quick_copy,
+            thumbnail_source: Some(image),
+            history_image,
+            delivery,
+        });
+    }
+
+    pub fn retry_history_entry(&self, history_id: &str, mode: RecognitionMode, open_main: bool) {
+        let Some(item) = self.history.get(history_id) else {
+            return;
+        };
+        let Some(image_path) = item.image_path else {
+            return;
+        };
+        let Ok(image) = image::open(&image_path) else {
+            return;
+        };
+        let image = image.to_rgba8();
+        let config = localocr_core::AppConfig::from_env();
+        let readiness = crate::preflight::check_mode(mode, &config);
+        if !readiness.ready {
+            if let Some(ui) = self.ui.upgrade() {
+                if open_main {
+                    crate::show_main_window(&ui, self);
+                }
+                ui.set_status_text(
+                    format!("无法用{}重新识别：{}", mode_label(mode), readiness.message).into(),
+                );
+                self.notify(&format!("缺少{}依赖", mode_label(mode)));
+            }
+            return;
+        }
+        let delivery = JobDelivery {
+            auto_copy: true,
+            auto_paste: false,
+            target_window: paste::external_foreground_window(),
+            keep_window_hidden: !open_main,
+            history_image: false,
+            history_id: Some(history_id.to_string()),
+        };
+        self.submit_with_delivery(
+            mode,
+            image,
+            &format!("历史重识 · {}", mode_label(mode)),
+            delivery,
         );
+        if open_main {
+            if let Some(ui) = self.ui.upgrade() {
+                crate::show_main_window(&ui, self);
+            }
+        }
     }
 
     fn remember_input(&self, ui: &AppWindow, image: &RgbaImage, display_name: &str) {
@@ -217,22 +416,34 @@ impl AppController {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let (active_id, pending) = {
+        let (active_id, pending_count) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                state.active.as_ref().map(|job| job.id.clone()),
-                state.pending.take(),
-            )
+            let active_id = match state.active.as_mut() {
+                Some(job) if job.cancelling => return,
+                Some(job) => {
+                    job.cancelling = true;
+                    Some(job.id.clone())
+                }
+                None => None,
+            };
+            let pending = state.pending.take();
+            (active_id, pending.is_some())
         };
-        drop(pending);
         if let Some(id) = active_id {
             self.worker.cancel(&id);
-            set_status(&ui, "正在取消识别任务…");
-        } else {
+            ui.set_cancelling(true);
+            if pending_count {
+                set_status(&ui, "正在取消当前任务和等待中的任务…");
+            } else {
+                set_status(&ui, "正在取消识别任务…");
+            }
+        } else if pending_count {
             set_status(&ui, "已取消等待队列中的任务");
+        } else {
+            set_status(&ui, "当前没有正在进行的识别任务");
         }
     }
 
@@ -263,33 +474,10 @@ impl AppController {
             .capturing = false;
     }
 
-    pub fn quick_return_enabled(&self) -> bool {
-        self.settings
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .screenshot_quick_return
-    }
-
-    pub fn text_quick_copy_enabled(&self) -> bool {
-        self.settings
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .text_quick_copy
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn enqueue_job(
-        &self,
-        ui: AppWindow,
-        mode: RecognitionMode,
-        display_name: String,
-        job_id: String,
-        input_path: PathBuf,
-        resources: Arc<JobResources>,
-        thumbnail_source: Option<RgbaImage>,
-        return_window: Option<isize>,
-        quick_copy: bool,
-    ) {
+    fn enqueue_job(&self, job: QueuedJob) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
         let busy = self
             .state
             .lock()
@@ -297,23 +485,18 @@ impl AppController {
             .active
             .is_some();
         if busy {
-            let replaced = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.pending.replace(QueuedJob {
-                    id: job_id,
-                    mode,
-                    display_name,
-                    input_path,
-                    resources,
-                    thumbnail_source,
-                    return_window,
-                    quick_copy,
-                })
-            };
+            let mode = job.mode;
+            let keep_hidden = job.delivery.keep_window_hidden;
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let replaced = state.pending.replace(job);
+            drop(state);
             drop(replaced);
+            if keep_hidden {
+                self.notify("已排队一个最新识别任务，完成后自动复制结果");
+            }
             ui.set_status_text(
                 format!(
                     "已将最新{}加入等待队列，当前任务完成后会自动开始",
@@ -323,33 +506,20 @@ impl AppController {
             );
             return;
         }
+        self.start_job_now(&ui, job);
+    }
 
-        self.start_job_now(
-            &ui,
+    fn start_job_now(&self, ui: &AppWindow, job: QueuedJob) {
+        let QueuedJob {
+            id: job_id,
             mode,
             display_name,
-            job_id,
             input_path,
             resources,
             thumbnail_source,
-            return_window,
-            quick_copy,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_job_now(
-        &self,
-        ui: &AppWindow,
-        mode: RecognitionMode,
-        display_name: String,
-        job_id: String,
-        input_path: PathBuf,
-        resources: Arc<JobResources>,
-        thumbnail_source: Option<RgbaImage>,
-        return_window: Option<isize>,
-        quick_copy: bool,
-    ) {
+            history_image,
+            delivery,
+        } = job;
         {
             let mut state = self
                 .state
@@ -362,14 +532,16 @@ impl AppController {
             state.active = Some(ActiveJob {
                 id: job_id.clone(),
                 _resources: Arc::clone(&resources),
-                return_window,
-                quick_copy,
+                history_image,
+                delivery,
+                cancelling: false,
             });
 
             ui.set_file_name(display_name.into());
             ui.set_has_image(true);
             ui.set_has_preview(false);
             ui.set_busy(true);
+            ui.set_cancelling(false);
             ui.set_result_text("".into());
             ui.set_result_meta("".into());
             ui.set_warning_text("".into());
@@ -400,12 +572,13 @@ impl AppController {
             let partial_controller = self.clone();
             let partial_job_id = job_id.clone();
             self.worker.submit(
+                job_id.clone(),
                 mode,
                 input_path,
-                move |stage| {
-                    let message = progress_message(stage);
+                move |progress| {
+                    let message = progress_message(progress);
                     let _ = progress_ui.upgrade_in_event_loop(move |ui| {
-                        if ui.get_busy() {
+                        if ui.get_busy() && !ui.get_cancelling() {
                             ui.set_status_text(message.into());
                         }
                     });
@@ -439,7 +612,7 @@ impl AppController {
                             .active
                             .as_ref()
                             .map(|job| job.id.clone());
-                        if active.as_deref() == Some(job_id.as_str()) {
+                        if active.as_deref() == Some(job_id.as_str()) && !ui.get_cancelling() {
                             ui.set_result_text(text.into());
                             ui.set_result_meta("正在生成…".into());
                             ui.set_status_text("正在接收模型生成结果…".into());
@@ -621,20 +794,19 @@ impl AppController {
             }
         };
 
-        let Some(job) = finished else {
+        let Some(mut job) = finished else {
             return;
         };
-        let quick_copy = job.quick_copy;
-        let quick_return = job.return_window.is_some();
-        let copy_on_finish = quick_copy || quick_return;
-        let defer_preview = copy_on_finish;
-        let quiet_feedback = self.quiet_feedback();
+        let delivery = job.delivery.clone();
+        let defer_preview = delivery.keep_window_hidden;
         ui.set_busy(false);
+        ui.set_cancelling(false);
 
         match result {
             Ok(result) => {
                 let prepared = prepare_result_text(mode, &result);
                 let rendered = prepared.text.clone();
+                let has_content = !result.text.trim().is_empty();
                 {
                     let mut state = self
                         .state
@@ -644,47 +816,89 @@ impl AppController {
                     state.rendered_text = Some(rendered.clone());
                     state.deferred_preview = defer_preview.then(|| (mode, rendered.clone()));
                 }
-                let copied = copy_on_finish.then(|| copy_to_clipboard(&rendered));
+                let table_html = table_payload_from_document(&result.document)
+                    .or_else(|| table_payload_from_text(&rendered))
+                    .map(|p| p.html_fragment);
+                if let Some(history_id) = delivery.history_id.as_deref() {
+                    self.history.update_recognition(
+                        history_id,
+                        &rendered,
+                        table_html,
+                        mode.key(),
+                        mode_label(mode),
+                        &result.engine,
+                    );
+                } else if has_content {
+                    let limit = self.settings.read().map(|s| s.history_limit).unwrap_or(200);
+                    self.history.add(
+                        NewHistoryEntry {
+                            text: rendered.clone(),
+                            table_html,
+                            mode_key: mode.key().to_string(),
+                            mode_label: mode_label(mode).to_string(),
+                            engine: result.engine.clone(),
+                            is_ocr: true,
+                            image: job.history_image.take(),
+                        },
+                        limit,
+                    );
+                }
+                self.notify_history_changed();
+
+                let should_copy = delivery.auto_copy || delivery.auto_paste;
+                let copied = if should_copy && has_content {
+                    let table_html_frag = table_payload_from_document(&result.document)
+                        .or_else(|| table_payload_from_text(&rendered))
+                        .map(|p| p.html_fragment);
+                    copy_result_for_document(&rendered, table_html_frag.as_deref()).is_ok()
+                } else {
+                    false
+                };
+                let paste_target = if copied && delivery.auto_paste {
+                    delivery.target_window
+                } else {
+                    None
+                };
+                if let Some(target) = paste_target {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(60));
+                        paste::paste_into_target(Some(target));
+                    });
+                }
+
                 apply_result_text(ui, mode, &result, prepared, &self.preview, !defer_preview);
                 ui.set_has_export(true);
-                if let Some(copied) = copied {
-                    if let Some(window) = job.return_window {
-                        activate_window(window);
-                    }
-                    if copied {
+                if has_content {
+                    if delivery.auto_paste {
                         ui.set_status_text(
-                            if quick_copy {
-                                "识别完成，结果已复制；打开主窗口可编辑"
+                            if paste_target.is_some() {
+                                "识别完成，已复制并自动粘贴回原窗口"
                             } else {
-                                "识别完成，结果已自动复制并返回原窗口"
+                                "识别完成，已复制到剪贴板"
                             }
                             .into(),
                         );
-                        if quiet_feedback || (quick_copy && job.return_window.is_none()) {
-                            self.notify(if quick_copy {
-                                "已复制，点击这里编辑"
-                            } else {
-                                "已复制"
-                            });
-                        }
-                    } else {
-                        ui.set_status_text("识别完成，但自动复制失败，请打开主窗口手动复制".into());
-                        if quiet_feedback {
-                            self.notify("识别完成，但自动复制失败；点击提示或托盘图标查看");
-                        }
-                        let _ = ui.show();
+                    } else if copied {
+                        ui.set_status_text("识别完成，结果已复制到剪贴板".into());
+                    } else if should_copy {
+                        ui.set_status_text("识别完成，但自动复制失败，请手动复制".into());
+                    }
+                }
+                if delivery.keep_window_hidden {
+                    if copied {
+                        self.notify("已复制到剪贴板，点击打开历史与重识");
+                    } else if !has_content {
+                        self.notify("未识别到文字，点击查看或换引擎重试");
+                    } else if should_copy {
+                        self.notify("识别完成但复制失败，点击打开历史记录");
+                        crate::show_main_window(ui, self);
                         self.flush_deferred_preview();
                     }
                 } else {
-                    ui.set_status_text(format!("{}完成", mode_label(mode)).into());
-                    if quiet_feedback {
-                        self.notify("识别完成，结果已保留");
-                    } else {
-                        let _ = ui.show();
-                    }
+                    crate::show_main_window(ui, self);
                 }
             }
-            Err(failure) if failure.code == WorkerErrorCode::Cancelled => {
+            Err(failure) if job.cancelling || failure.code == WorkerErrorCode::Cancelled => {
                 {
                     let mut state = self
                         .state
@@ -702,12 +916,10 @@ impl AppController {
                 ui.set_result_pane(0);
                 ui.set_confirm_clear(false);
                 ui.set_status_text("识别任务已取消".into());
-                if !copy_on_finish {
-                    if quiet_feedback {
-                        self.notify("识别已取消");
-                    } else {
-                        let _ = ui.show();
-                    }
+                if delivery.keep_window_hidden {
+                    self.notify("识别任务已取消");
+                } else {
+                    crate::show_main_window(ui, self);
                 }
             }
             Err(failure) => {
@@ -728,14 +940,10 @@ impl AppController {
                 ui.set_result_pane(0);
                 ui.set_confirm_clear(false);
                 ui.set_status_text("识别失败，请查看结果区提示".into());
-                if quiet_feedback {
-                    self.notify("识别失败，点击提示或托盘图标查看");
-                } else {
-                    let _ = ui.show();
-                }
+                self.notify(&format!("{}识别失败，点击查看详情", mode_label(mode)));
+                crate::show_main_window(ui, self);
             }
         }
-        drop(job);
         self.start_next_pending(ui);
     }
 
@@ -770,25 +978,9 @@ impl AppController {
             state.pending.take()
         };
         if let Some(job) = next {
-            self.start_job_now(
-                ui,
-                job.mode,
-                job.display_name,
-                job.id,
-                job.input_path,
-                job.resources,
-                job.thumbnail_source,
-                job.return_window,
-                job.quick_copy,
-            );
+            self.start_job_now(ui, job);
         }
     }
-}
-
-fn copy_to_clipboard(text: &str) -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.set_text(text.to_string()))
-        .is_ok()
 }
 
 fn spawn_thumbnail(
@@ -894,6 +1086,18 @@ fn cleanup_dir(path: &Path) {
 
 fn set_status(ui: &AppWindow, message: &str) {
     ui.set_status_text(message.into());
+}
+
+pub(crate) fn copy_result_for_document(
+    text: &str,
+    stored_html_fragment: Option<&str>,
+) -> Result<bool, String> {
+    if let Some(payload) = crate::copy_formats::table_payload_for_copy(text, stored_html_fragment) {
+        paste::set_clipboard_table(&payload.html_fragment, &payload.tsv)?;
+        return Ok(true);
+    }
+    paste::set_clipboard_text(text)?;
+    Ok(true)
 }
 
 fn default_export_name(

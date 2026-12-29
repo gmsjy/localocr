@@ -53,12 +53,61 @@ impl RecognitionRuntime {
         self.text_engine.is_some()
     }
 
+    pub fn preload_text_model(&mut self) -> Result<(), OcrError> {
+        if self.text_engine.is_some() {
+            return Ok(());
+        }
+        let runtime = self.shared_ocr_runtime()?;
+        self.text_engine = Some(RapidTextEngine::load(
+            &self.config.models_dir,
+            &runtime,
+            self.config.text_threads,
+            self.config.text_execution_provider,
+            self.config.text_det_max_side,
+            self.config.text_det_max_pixels,
+            self.config.text_det_adaptive,
+        )?);
+        Ok(())
+    }
+
+    pub fn warmup_text_model(&mut self) -> Result<(), OcrError> {
+        self.preload_text_model()?;
+        let image = image::RgbImage::from_pixel(96, 48, image::Rgb([255, 255, 255]));
+        let token = OcrCancellationToken::new();
+        if let Some(engine) = self.text_engine.as_mut() {
+            engine.recognize_image(&image, &token)?;
+        }
+        Ok(())
+    }
+
+    fn text_engine_for_image(&mut self, image_path: &Path) -> Result<(), OcrError> {
+        let _ = image_path;
+        if self.text_engine.is_some() {
+            return Ok(());
+        }
+        let runtime = self.shared_ocr_runtime()?;
+        self.text_engine = Some(RapidTextEngine::load(
+            &self.config.models_dir,
+            &runtime,
+            self.config.text_threads,
+            self.config.text_execution_provider,
+            self.config.text_det_max_side,
+            self.config.text_det_max_pixels,
+            self.config.text_det_adaptive,
+        )?);
+        Ok(())
+    }
+
     pub fn vlm_server_running(&self) -> bool {
         self.vlm_server.is_running()
     }
 
     pub fn stop_idle_vlm(&mut self, idle_timeout: Duration) {
         self.vlm_server.stop_idle(idle_timeout);
+    }
+
+    pub fn stop_vlm(&mut self) {
+        self.vlm_server.stop();
     }
 
     pub fn recognize(
@@ -93,17 +142,7 @@ impl RecognitionRuntime {
 
         let (engine, text, regions, note, document) = match mode {
             RecognitionMode::Text => {
-                if self.text_engine.is_none() {
-                    let runtime = self.shared_ocr_runtime()?;
-                    self.text_engine = Some(RapidTextEngine::load(
-                        &self.config.models_dir,
-                        &runtime,
-                        self.config.text_threads,
-                        self.config.text_execution_provider,
-                        self.config.text_det_max_side,
-                        self.config.text_det_max_pixels,
-                    )?);
-                }
+                self.text_engine_for_image(image_path)?;
                 cancellation.checkpoint()?;
                 let (text, regions) = self
                     .text_engine
@@ -219,6 +258,7 @@ impl RecognitionRuntime {
                 self.config.text_execution_provider,
                 self.config.text_det_max_side,
                 self.config.text_det_max_pixels,
+                self.config.text_det_adaptive,
             )?);
         }
         progress(ProgressInfo::stage(ProgressStage::Recognizing));
@@ -408,6 +448,21 @@ impl RecognitionRuntime {
         cancellation: &OcrCancellationToken,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<(String, Option<String>), OcrError> {
+        if std::env::var_os("LOCALOCR_TABLE_CROP")
+            .and_then(|value| value.to_str().map(|s| s == "0"))
+            .unwrap_or(false)
+        {
+            return Ok((
+                vlm::recognize_stream(
+                    RecognitionMode::Table,
+                    image_path,
+                    config,
+                    cancellation,
+                    on_delta,
+                )?,
+                Some("已按设置跳过表格裁剪（整图送 VLM）".to_string()),
+            ));
+        }
         let Some(installed) = LayoutModelManager::new(&self.config.models_dir)
             .ok()
             .and_then(|manager| manager.installed_model(PADDLE_LAYOUT_MODEL_ID))

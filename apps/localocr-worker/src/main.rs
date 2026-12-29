@@ -100,7 +100,7 @@ enum Incoming {
 
 fn main() {
     let idle_timeout = idle_timeout();
-    let vlm_idle_timeout = vlm_idle_timeout().min(idle_timeout);
+    let vlm_idle_timeout = vlm_idle_timeout();
     let config = AppConfig::from_env();
     let shared = Arc::new(SharedState::new());
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>();
@@ -200,6 +200,19 @@ fn main() {
                     break;
                 }
             }
+            Incoming::Request(WorkerRequest::Warmup { id }) => {
+                let result = {
+                    let mut runtime = runtime
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    runtime.warmup_text_model()
+                };
+                match result {
+                    Ok(()) => write_event(&mut output, &WorkerEvent::WarmedUp { id }),
+                    Err(error) => write_ocr_error(&mut output, &id, &error),
+                }
+                idle_deadline = Instant::now() + idle_timeout;
+            }
             Incoming::Invalid(message) => {
                 write_error(&mut output, "", WorkerErrorCode::InvalidRequest, &message);
             }
@@ -251,6 +264,9 @@ fn run_vlm_job(
     let mut runtime = runtime
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if token.is_cancelled() {
+        runtime.stop_vlm();
+    }
     let output = RefCell::new(output);
     let result = runtime.recognize_with_stream(
         mode,
@@ -266,6 +282,10 @@ fn run_vlm_job(
         },
     );
     let mut output = output.into_inner();
+    let should_stop_vlm = token.is_cancelled() || matches!(result, Err(OcrError::Timeout(_)));
+    if should_stop_vlm {
+        runtime.stop_vlm();
+    }
     match result {
         Ok(result) => write_result(&mut output, job_id, result),
         Err(error) => write_ocr_error(&mut output, job_id, &error),
@@ -349,7 +369,7 @@ fn vlm_idle_timeout() -> Duration {
     let seconds = std::env::var("LOCALOCR_VLM_IDLE_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(30)
+        .unwrap_or(180)
         .max(5);
     Duration::from_secs(seconds)
 }
@@ -448,6 +468,7 @@ fn ocr_error_code(error: &OcrError) -> WorkerErrorCode {
         }
         OcrError::Layout(_) => WorkerErrorCode::EngineUnavailable,
         OcrError::ModelMissing(_) => WorkerErrorCode::ModelMissing,
+        OcrError::Timeout(_) => WorkerErrorCode::Timeout,
         OcrError::BuildRequest(_) | OcrError::VlmTransport(_) | OcrError::VlmHttp { .. } => {
             WorkerErrorCode::VlmUnavailable
         }

@@ -141,6 +141,20 @@ impl RapidOcr {
         &self.cfg
     }
 
+    pub fn set_detector_input_limits(
+        &mut self,
+        input_limits: crate::config::DetInputLimits,
+    ) -> bool {
+        let Some(detector) = self.detector.as_mut() else {
+            return false;
+        };
+        detector.set_input_limits(input_limits.clone());
+        if let Some(cfg) = self.cfg.det.as_mut() {
+            cfg.input_limits = input_limits;
+        }
+        true
+    }
+
     /// Returns the enabled pipeline stages.
     pub fn pipeline(&self) -> PipelineConfig {
         self.cfg.pipeline

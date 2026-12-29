@@ -1,15 +1,19 @@
 use std::fs;
 use std::path::PathBuf;
 
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use serde::{Deserialize, Serialize};
+
+use crate::hotkey::{
+    DEFAULT_ENGINE_HOTKEY, DEFAULT_HISTORY_HOTKEY, DEFAULT_QUICK_HOTKEY, canonical_hotkey,
+};
 
 pub const HOTKEY_LABELS: [&str; 3] = ["Ctrl + Alt + O", "Ctrl + Shift + O", "Alt + Shift + O"];
 pub const IDLE_OPTIONS: [u64; 5] = [30, 60, 90, 180, 300];
 pub const THREAD_OPTIONS: [u32; 4] = [0, 4, 6, 8];
-pub const GPU_LAYER_OPTIONS: [i32; 2] = [0, 99];
+pub const GPU_LAYER_OPTIONS: [i32; 3] = [0, 20, 99];
 pub const EXPORT_OPTIONS: [&str; 4] = ["auto", "md", "html", "txt"];
-const SETTINGS_VERSION: u8 = 1;
+pub const HISTORY_LIMIT_OPTIONS: [u32; 4] = [50, 100, 200, 500];
+const SETTINGS_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,6 +30,44 @@ pub struct AppSettings {
     pub screenshot_quick_return: bool,
     pub text_quick_copy: bool,
     pub text_quick_setup_done: bool,
+    #[serde(default)]
+    pub quick_hotkey: String,
+    #[serde(default = "default_engine_hotkey")]
+    pub engine_hotkey: String,
+    #[serde(default = "default_history_hotkey")]
+    pub history_hotkey: String,
+    #[serde(default = "default_true")]
+    pub auto_copy_results: bool,
+    #[serde(default)]
+    pub auto_paste_results: bool,
+    #[serde(default)]
+    pub record_clipboard_text: bool,
+    #[serde(default)]
+    pub history_paused: bool,
+    #[serde(default = "default_history_limit")]
+    pub history_limit: u32,
+    #[serde(default = "default_engine_mode")]
+    pub default_engine_mode: String,
+}
+
+fn default_engine_hotkey() -> String {
+    DEFAULT_ENGINE_HOTKEY.to_string()
+}
+
+fn default_history_hotkey() -> String {
+    DEFAULT_HISTORY_HOTKEY.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_history_limit() -> u32 {
+    200
+}
+
+fn default_engine_mode() -> String {
+    "auto".to_string()
 }
 
 impl Default for AppSettings {
@@ -34,7 +76,7 @@ impl Default for AppSettings {
             settings_version: SETTINGS_VERSION,
             hotkey_preset: 0,
             worker_idle_seconds: 180,
-            launch_at_startup: true,
+            launch_at_startup: false,
             start_minimized: true,
             quiet_feedback: true,
             vlm_threads: 0,
@@ -43,37 +85,44 @@ impl Default for AppSettings {
             screenshot_quick_return: true,
             text_quick_copy: true,
             text_quick_setup_done: false,
+            quick_hotkey: DEFAULT_QUICK_HOTKEY.to_string(),
+            engine_hotkey: DEFAULT_ENGINE_HOTKEY.to_string(),
+            history_hotkey: DEFAULT_HISTORY_HOTKEY.to_string(),
+            auto_copy_results: true,
+            auto_paste_results: false,
+            record_clipboard_text: false,
+            history_paused: false,
+            history_limit: 200,
+            default_engine_mode: default_engine_mode(),
         }
     }
 }
 
 impl AppSettings {
     pub fn load() -> Self {
+        Self::load_with(|| {
+            let _ = crate::autostart::remove_if_points_to_current_exe();
+        })
+    }
+
+    fn load_with(clear_autostart: impl FnOnce()) -> Self {
         let mut migrated = false;
+        let mut clear_silent_autostart = false;
         let mut settings = config_path()
             .and_then(|path| fs::read_to_string(path).ok())
             .and_then(|content| {
-                let parsed = toml::from_str::<Self>(&content).ok()?;
-                let table = toml::from_str::<toml::Table>(&content).ok()?;
-                if table.contains_key("settings_version") {
-                    Some(parsed)
-                } else {
-                    let mut settings = parsed;
-                    let has_daily_preferences = table.contains_key("launch_at_startup")
-                        || table.contains_key("quiet_feedback");
-                    if has_daily_preferences {
-                        settings.settings_version = SETTINGS_VERSION;
-                    } else {
-                        settings.migrate_legacy_defaults();
-                    }
-                    migrated = true;
-                    Some(settings)
-                }
+                let (parsed, clear_autostart) = Self::parse_migrated(&content)?;
+                clear_silent_autostart = clear_autostart;
+                migrated = true;
+                Some(parsed)
             })
             .unwrap_or_default();
         if migrated {
             settings.normalize();
             let _ = settings.save();
+        }
+        if clear_silent_autostart {
+            clear_autostart();
         }
         if let Some(value) = env_u64("LOCALOCR_WORKER_IDLE_SECONDS") {
             settings.worker_idle_seconds = value;
@@ -86,6 +135,18 @@ impl AppSettings {
         }
         settings.normalize();
         settings
+    }
+
+    fn parse_migrated(content: &str) -> Option<(Self, bool)> {
+        let mut parsed = toml::from_str::<Self>(content).ok()?;
+        let table = toml::from_str::<toml::Table>(content).ok()?;
+        if table.contains_key("settings_version") && parsed.settings_version >= SETTINGS_VERSION {
+            return Some((parsed, false));
+        }
+        let clear_autostart = parsed.launch_at_startup;
+        parsed.launch_at_startup = false;
+        parsed.migrate_legacy_defaults();
+        Some((parsed, clear_autostart))
     }
 
     fn migrate_legacy_defaults(&mut self) {
@@ -107,10 +168,71 @@ impl AppSettings {
             .copied()
             .min_by_key(|value| value.abs_diff(self.vlm_threads))
             .unwrap_or(0);
-        self.gpu_layers = if self.gpu_layers > 0 { 99 } else { 0 };
+        self.gpu_layers = GPU_LAYER_OPTIONS
+            .iter()
+            .copied()
+            .min_by_key(|value| value.abs_diff(self.gpu_layers))
+            .unwrap_or(0);
         if !EXPORT_OPTIONS.contains(&self.default_export.as_str()) {
             self.default_export = "auto".to_string();
         }
+        self.normalize_hotkeys();
+        self.history_limit = HISTORY_LIMIT_OPTIONS
+            .iter()
+            .copied()
+            .min_by_key(|value| value.abs_diff(self.history_limit))
+            .unwrap_or(200);
+        if !matches!(
+            self.default_engine_mode.as_str(),
+            "text" | "auto" | "formula" | "table" | "handwriting"
+        ) {
+            self.default_engine_mode = "auto".to_string();
+        }
+    }
+
+    fn normalize_hotkeys(&mut self) {
+        let legacy_quick = match self.hotkey_preset {
+            1 => "Ctrl+Shift+O",
+            2 => "Alt+Shift+O",
+            _ => DEFAULT_QUICK_HOTKEY,
+        };
+        let candidates = [
+            (&mut self.quick_hotkey, legacy_quick),
+            (&mut self.engine_hotkey, DEFAULT_ENGINE_HOTKEY),
+            (&mut self.history_hotkey, DEFAULT_HISTORY_HOTKEY),
+        ];
+        let mut used: Vec<String> = Vec::new();
+        let fallbacks = [
+            DEFAULT_QUICK_HOTKEY,
+            DEFAULT_ENGINE_HOTKEY,
+            DEFAULT_HISTORY_HOTKEY,
+            "Ctrl+Alt+Q",
+            "Ctrl+Shift+H",
+            "Alt+Shift+H",
+        ];
+        let mut result = Vec::new();
+        for (slot, fallback) in candidates {
+            let initial = if slot.trim().is_empty() {
+                fallback
+            } else {
+                slot.trim()
+            };
+            let mut resolved = canonical_hotkey(initial).unwrap_or_else(|_| fallback.to_string());
+            if used.contains(&resolved) {
+                if let Some(alt) = fallbacks
+                    .iter()
+                    .map(|s| s.to_string())
+                    .find(|candidate| !used.contains(candidate))
+                {
+                    resolved = alt;
+                }
+            }
+            used.push(resolved.clone());
+            result.push(resolved);
+        }
+        self.quick_hotkey = result[0].clone();
+        self.engine_hotkey = result[1].clone();
+        self.history_hotkey = result[2].clone();
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -122,10 +244,6 @@ impl AppSettings {
         let temporary = path.with_extension("toml.tmp");
         fs::write(&temporary, content).map_err(|error| format!("写入配置失败：{error}"))?;
         fs::rename(&temporary, &path).map_err(|error| format!("提交配置失败：{error}"))
-    }
-
-    pub fn hotkey_index(&self) -> i32 {
-        i32::from(self.hotkey_preset)
     }
 
     pub fn idle_index(&self) -> i32 {
@@ -177,19 +295,6 @@ impl AppSettings {
     }
 }
 
-pub fn hotkey_spec(index: u8) -> (Modifiers, Code) {
-    match index {
-        1 => (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyO),
-        2 => (Modifiers::ALT | Modifiers::SHIFT, Code::KeyO),
-        _ => (Modifiers::CONTROL | Modifiers::ALT, Code::KeyO),
-    }
-}
-
-pub fn hotkey(index: u8) -> HotKey {
-    let (modifiers, code) = hotkey_spec(index);
-    HotKey::new(Some(modifiers), code)
-}
-
 fn option_index<T: Copy + Eq>(options: &[T], value: T) -> i32 {
     options
         .iter()
@@ -225,7 +330,7 @@ fn env_i32(key: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, hotkey_spec};
+    use super::AppSettings;
 
     #[test]
     fn defaults_and_toml_round_trip_are_stable() {
@@ -237,10 +342,12 @@ mod tests {
         let legacy = toml::from_str::<AppSettings>("hotkey_preset = 1").unwrap();
         assert!(legacy.screenshot_quick_return);
         assert!(legacy.text_quick_copy);
-        assert!(legacy.launch_at_startup);
+        assert!(!legacy.launch_at_startup);
         assert!(legacy.start_minimized);
         assert!(legacy.quiet_feedback);
         assert_eq!(legacy.worker_idle_seconds, 180);
+        assert!(!settings.launch_at_startup);
+        assert_eq!(settings.settings_version, 2);
     }
 
     #[test]
@@ -259,10 +366,11 @@ mod tests {
         assert_eq!(settings.hotkey_preset, 2);
         assert_eq!(settings.worker_idle_seconds, 60);
         assert_eq!(settings.vlm_threads, 4);
-        assert_eq!(settings.gpu_layers, 99);
+        assert_eq!(settings.gpu_layers, 20);
         assert_eq!(settings.default_export, "auto");
         assert!(!settings.screenshot_quick_return);
-        assert_ne!(hotkey_spec(0), hotkey_spec(1));
+        assert_ne!(settings.quick_hotkey, settings.engine_hotkey);
+        assert_ne!(settings.engine_hotkey, settings.history_hotkey);
     }
 
     #[test]
@@ -273,7 +381,8 @@ mod tests {
         };
         settings.migrate_legacy_defaults();
         assert_eq!(settings.worker_idle_seconds, 180);
-        assert_eq!(settings.settings_version, 1);
+        assert_eq!(settings.settings_version, 2);
+        assert!(!settings.launch_at_startup);
 
         let mut explicit = AppSettings {
             worker_idle_seconds: 60,
@@ -281,5 +390,47 @@ mod tests {
         };
         explicit.migrate_legacy_defaults();
         assert_eq!(explicit.worker_idle_seconds, 60);
+    }
+
+    #[test]
+    fn migrates_v1_autostart_to_opt_in_and_preserves_v2_choice() {
+        let (v1, clear_v1) = AppSettings::parse_migrated(
+            "settings_version = 1\nlaunch_at_startup = true\nworker_idle_seconds = 60\n",
+        )
+        .unwrap();
+        assert!(!v1.launch_at_startup);
+        assert!(clear_v1);
+        assert_eq!(v1.worker_idle_seconds, 60);
+        assert_eq!(v1.settings_version, 2);
+
+        let (v2, clear_v2) =
+            AppSettings::parse_migrated("settings_version = 2\nlaunch_at_startup = true\n")
+                .unwrap();
+        assert!(v2.launch_at_startup);
+        assert_eq!(v2.settings_version, 2);
+        assert!(!clear_v2);
+
+        let (legacy, clear_legacy) =
+            AppSettings::parse_migrated("launch_at_startup = true\nworker_idle_seconds = 90\n")
+                .unwrap();
+        assert!(!legacy.launch_at_startup);
+        assert!(clear_legacy);
+        assert_eq!(legacy.worker_idle_seconds, 180);
+        assert_eq!(legacy.settings_version, 2);
+    }
+
+    #[test]
+    fn v2_without_new_fields_keeps_autostart_and_defaults_to_three_distinct_hotkeys() {
+        let (mut parsed, clear) =
+            AppSettings::parse_migrated("settings_version = 2\nlaunch_at_startup = true\n")
+                .unwrap();
+        assert!(!clear);
+        assert!(parsed.launch_at_startup);
+        parsed.normalize();
+        assert_eq!(parsed.quick_hotkey, "Ctrl+Alt+O");
+        assert_eq!(parsed.engine_hotkey, "Ctrl+Shift+O");
+        assert_eq!(parsed.history_hotkey, "Ctrl+Alt+H");
+        assert!(!parsed.record_clipboard_text);
+        assert!(parsed.auto_copy_results);
     }
 }

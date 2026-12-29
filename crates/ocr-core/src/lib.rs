@@ -18,7 +18,7 @@ mod vlm_server;
 
 use std::path::Path;
 
-pub use config::{AppConfig, TextExecutionProvider, VlmConfig};
+pub use config::{AppConfig, TextExecutionProvider, VlmConfig, adaptive_text_det_limits};
 pub use document::{
     BlockContent, BlockRole, BoundingBox, DocumentBlock, DocumentPage, RecognitionDocument, Table,
     TableCell,
@@ -31,8 +31,8 @@ pub use layout_model::{
     LayoutModelManager, LayoutModelPackage, PADDLE_LAYOUT_MODEL_ID, builtin_layout_package,
 };
 pub use otsl::{
-    MarkdownTable, OtslError, parse_markdown_table, parse_otsl, table_to_csv, table_to_html,
-    table_to_markdown, table_to_tsv,
+    MarkdownTable, OtslError, parse_markdown_table, parse_otsl, table_to_clipboard_html,
+    table_to_csv, table_to_html, table_to_markdown, table_to_tsv,
 };
 pub use rapidocr_core::OcrCancellationToken;
 pub use rapidocr_core::OcrErrorKind;

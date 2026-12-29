@@ -3,11 +3,18 @@
 mod autostart;
 mod capture;
 mod capture_flow;
+mod clipboard_monitor;
 mod controller;
+mod copy_formats;
 mod document_preview;
+mod history;
+mod history_controller;
+mod hotkey;
 mod instance;
 mod notification;
 mod package_controller;
+mod paste;
+mod portable;
 mod preflight;
 mod preview_controller;
 mod settings;
@@ -26,12 +33,13 @@ use controller::AppController;
 use package_controller::PackageController;
 use preview_controller::PreviewController;
 use settings::AppSettings;
-use settings_controller::{HotkeyController, SettingsController, update_settings};
+use settings_controller::{SettingsController, update_settings};
 use worker_process::{WorkerHandle, WorkerTuning};
 
 slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    portable::apply_from_exe();
     let arguments = std::env::args().collect::<Vec<_>>();
     let launched_at_startup = arguments.iter().any(|argument| argument == "--autostart");
     match arguments.get(1).map(String::as_str) {
@@ -54,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let Some(_single_instance) = instance::acquire()? else {
+    let Some(single_instance) = instance::acquire()? else {
         return Ok(());
     };
 
@@ -81,11 +89,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu_layers: initial_settings.gpu_layers,
     });
     let preview = PreviewController::new(ui.as_weak());
+    let history_store = Arc::new(history::HistoryStore::open(
+        history::HistoryStore::default_dir(),
+    ));
     let controller = AppController::new(
         ui.as_weak(),
         worker.clone(),
         Arc::clone(&app_settings),
         preview.clone(),
+        Arc::clone(&history_store),
+    );
+    window_focus::install_repaint_guards(&ui);
+    #[cfg(windows)]
+    instance::spawn_show_listener(
+        single_instance.event_handle_value(),
+        ui.as_weak(),
+        controller.clone(),
     );
     let model_center = ModelCenterWindow::new()?;
     let settings_window = SettingsWindow::new()?;
@@ -104,8 +123,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     layout_controller.wire_layout(&model_center);
     text_controller.wire_text(&model_center);
 
-    let hotkeys = Arc::new(HotkeyController::new(ui.as_weak()));
-    let hotkey_error = hotkeys.apply(initial_settings.hotkey_preset).err();
+    let history_window = HistoryWindow::new()?;
+    let history_controller = history_controller::HistoryController::new(
+        history_window.as_weak(),
+        Arc::clone(&history_store),
+        controller.clone(),
+        Arc::clone(&app_settings),
+    );
+    history_controller.wire(&history_window);
+    history_window
+        .window()
+        .on_close_requested(|| CloseRequestResponse::HideWindow);
+    {
+        let history_weak = history_window.as_weak();
+        let store = Arc::clone(&history_store);
+        let controller_for_hist = controller.clone();
+        let settings_for_hist = Arc::clone(&app_settings);
+        let state_for_hist = history_controller.shared_state();
+        controller.on_history_changed(move || {
+            let store = Arc::clone(&store);
+            let controller = controller_for_hist.clone();
+            let settings = Arc::clone(&settings_for_hist);
+            let state_for_hist = Arc::clone(&state_for_hist);
+            let weak = history_weak.clone();
+            let weak_for_closure = weak.clone();
+            let _ = weak.upgrade_in_event_loop(move |_| {
+                if let Some(window) = weak_for_closure.upgrade() {
+                    if window.window().is_visible() {
+                        let hc = history_controller::HistoryController::with_state(
+                            weak_for_closure.clone(),
+                            store,
+                            controller,
+                            settings,
+                            state_for_hist,
+                        );
+                        hc.refresh_if_visible();
+                    }
+                }
+            });
+        });
+    }
+
+    clipboard_monitor::start(Arc::clone(&app_settings), controller.clone());
+
+    let hotkeys = hotkey::HotkeyService::start({
+        let ui_weak = ui.as_weak();
+        let controller = controller.clone();
+        let settings = Arc::clone(&app_settings);
+        let history_controller = history_controller.clone();
+        let history_window_for_hk = history_window.as_weak();
+        move |action| {
+            let controller = controller.clone();
+            let settings = settings.read().map(|s| s.clone()).unwrap_or_default();
+            let history_controller = history_controller.clone();
+            let ui_weak = ui_weak.clone();
+            let history_window_for_hk = history_window_for_hk.clone();
+            let _ = ui_weak.upgrade_in_event_loop(move |ui| match action {
+                hotkey::HotkeyAction::QuickText => {
+                    trigger_quick_capture(
+                        &ui,
+                        &controller,
+                        &settings,
+                        Some(history_window_for_hk.clone()),
+                    );
+                }
+                hotkey::HotkeyAction::EngineCapture => {
+                    trigger_engine_capture(
+                        &ui,
+                        &controller,
+                        &settings,
+                        Some(history_window_for_hk.clone()),
+                    );
+                }
+                hotkey::HotkeyAction::History => {
+                    history_controller.open_or_toggle();
+                }
+            });
+        }
+    });
+    let hotkey_error = hotkeys
+        .apply(
+            &initial_settings.quick_hotkey,
+            &initial_settings.engine_hotkey,
+            &initial_settings.history_hotkey,
+        )
+        .err();
     let settings_controller = SettingsController::new(
         settings_window.as_weak(),
         Arc::clone(&app_settings),
@@ -114,6 +216,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app_config.runtimes_dir.clone(),
     );
     settings_controller.wire(&settings_window);
+    {
+        let history_controller = history_controller.clone();
+        settings_window.on_open_history_requested(move || {
+            history_controller.open();
+        });
+    }
+    {
+        let settings_weak = settings_window.as_weak();
+        let settings_controller = settings_controller.clone();
+        history_controller.on_open_settings(move || {
+            if let Some(settings) = settings_weak.upgrade() {
+                settings_controller.refresh(&settings);
+                let _ = settings.show();
+                schedule_fit_window_to_work_area("LocalOCR · 设置");
+            }
+        });
+    }
     settings_window
         .window()
         .on_close_requested(|| CloseRequestResponse::HideWindow);
@@ -128,6 +247,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &text_controller,
         &settings_window,
         &settings_controller,
+        &history_controller,
+        history_window.as_weak(),
         &app_settings,
         &app_config,
         &preview,
@@ -140,6 +261,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = snapshot.save() {
             eprintln!("failed to save first-run setup state: {error}");
         }
+    }
+    if text_model_installed {
+        let worker_for_warmup = worker.clone();
+        std::thread::Builder::new()
+            .name("localocr-worker-warmup".to_string())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(1200));
+                let _ = worker_for_warmup.warmup_blocking(Duration::from_secs(20));
+            })
+            .ok();
     }
     let text_quick_setup_needed = !text_model_installed && !initial_settings.text_quick_setup_done;
     let manual_first_setup = text_quick_setup_needed && !launched_at_startup;
@@ -189,32 +320,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_status_text(startup_errors.join("；").into());
         }
     }
-    let tray = create_tray(&ui, &worker, &controller)?;
+    let tray = create_tray(
+        &ui,
+        &worker,
+        &controller,
+        &history_controller,
+        history_window.as_weak(),
+    )?;
     if !start_minimized || manual_first_setup {
         ui.show()?;
+        window_focus::force_full_repaint(&ui);
         schedule_fit_window_to_work_area("LocalOCR");
     }
     tray.show()?;
-    let ui_for_notification = ui.as_weak();
-    let controller_for_notification = controller.clone();
+    let history_for_notification = history_controller.clone();
     slint::Timer::single_shot(Duration::from_millis(50), move || {
-        let ui_for_notification = ui_for_notification.clone();
-        let controller_for_notification = controller_for_notification.clone();
+        let history_for_notification = history_for_notification.clone();
         notification::set_click_handler(move || {
-            if let Some(ui) = ui_for_notification.upgrade() {
-                ui.window().set_minimized(false);
-                let _ = ui.show();
-                controller_for_notification.flush_deferred_preview();
-                schedule_fit_window_to_work_area("LocalOCR");
-            }
+            let history_for_notification = history_for_notification.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                history_for_notification.open();
+            });
         });
     });
     slint::run_event_loop()?;
+    history_store.save_all_now();
 
     worker.shutdown_blocking(Duration::from_secs(2));
     let _ = tray.hide();
     let _ = ui.hide();
     Ok(())
+}
+
+pub(crate) fn show_main_window(ui: &AppWindow, controller: &AppController) {
+    #[cfg(windows)]
+    let mut native_out_of_sync = false;
+
+    ui.window().set_minimized(false);
+    #[cfg(windows)]
+    if let Some(hwnd) = window_focus::native_main_window_handle(ui) {
+        let native_visible =
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) } != 0;
+        native_out_of_sync = ui.window().is_visible() != native_visible;
+    }
+
+    if native_out_of_sync {
+        let _ = ui.hide();
+    }
+    if !ui.window().is_visible() {
+        let _ = ui.show();
+    }
+    controller.flush_deferred_preview();
+    schedule_fit_window_to_work_area("LocalOCR");
+
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = window_focus::native_main_window_handle(ui) {
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SW_RESTORE, SetForegroundWindow, ShowWindow,
+                };
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    window_focus::force_full_repaint(ui);
+    ui.window().request_redraw();
 }
 
 fn configure_renderer() -> Result<(), Box<dyn std::error::Error>> {
@@ -232,31 +404,90 @@ fn worker_probe(image_path: &str, mode: RecognitionMode) -> Result<(), Box<dyn s
     use std::sync::mpsc;
 
     let worker = WorkerHandle::spawn(Duration::from_secs(5));
-    let (sender, receiver) = mpsc::channel();
+    if let Some(layers) = std::env::var("LOCALOCR_PROBE_GPU_LAYERS")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+    {
+        worker.update_runtime(crate::worker_process::WorkerTuning {
+            idle_seconds: 180,
+            vlm_threads: 6,
+            gpu_layers: layers,
+        });
+    }
     let stream = std::env::var_os("LOCALOCR_PROBE_STREAM").is_some();
-    worker.submit(
-        mode,
-        std::path::PathBuf::from(image_path),
-        |_| {},
-        move |delta| {
-            if stream {
-                eprint!("{delta}");
-                let _ = std::io::stderr().flush();
+    let warmup_ms = if std::env::var_os("LOCALOCR_PROBE_WARMUP").is_some() {
+        let started = std::time::Instant::now();
+        worker
+            .warmup_blocking(Duration::from_secs(30))
+            .map_err(|failure| failure.message)?;
+        started.elapsed().as_millis()
+    } else {
+        0
+    };
+    let started = std::time::Instant::now();
+    let repeats = std::env::var("LOCALOCR_PROBE_REPEATS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let mut job_ms = 0.0;
+    let mut first_job_ms = 0.0;
+    let mut last_error: Option<String> = None;
+    let mut result_doc: Option<RecognitionResult> = None;
+    for _ in 0..repeats {
+        let (sender, receiver) =
+            mpsc::channel::<Result<RecognitionResult, crate::worker_process::WorkerFailure>>();
+        let started_one = std::time::Instant::now();
+        worker.submit(
+            format!("probe-{}", std::process::id()),
+            mode,
+            std::path::PathBuf::from(image_path),
+            |_| {},
+            move |delta| {
+                if stream {
+                    eprint!("{delta}");
+                    let _ = std::io::stderr().flush();
+                }
+            },
+            move |result| {
+                let _ = sender.send(result);
+            },
+        );
+        let received = receiver.recv_timeout(Duration::from_secs(300))?;
+        job_ms = started_one.elapsed().as_secs_f64() * 1000.0;
+        if first_job_ms == 0.0 {
+            first_job_ms = job_ms;
+        }
+        match received {
+            Ok(document) => {
+                result_doc = Some(document);
             }
-        },
-        move |result| {
-            let _ = sender.send(result);
-        },
-    );
-    let result = receiver.recv_timeout(Duration::from_secs(180))?;
+            Err(failure) => {
+                last_error = Some(failure.message);
+                break;
+            }
+        }
+    }
+    let _ = started;
     worker.shutdown_blocking(Duration::from_secs(2));
 
-    match result {
-        Ok(document) => {
+    match result_doc {
+        Some(document) => {
+            let stats = format!(
+                "worker_first_job_ms={first_job_ms:.1} worker_last_job_ms={job_ms:.1} warmup_ms={warmup_ms} repeats={repeats}"
+            );
+            if let Some(path) = std::env::var_os("LOCALOCR_PROBE_STATS_FILE") {
+                let _ = std::fs::write(path, &stats);
+            }
+            eprintln!("{stats}");
             println!("{}", serde_json::to_string_pretty(&document)?);
             Ok(())
         }
-        Err(failure) => Err(format!("worker probe failed: {failure}").into()),
+        None => Err(format!(
+            "worker probe failed: {}",
+            last_error.unwrap_or_else(|| "unknown".into())
+        )
+        .into()),
     }
 }
 
@@ -290,6 +521,8 @@ fn wire_main_window(
     text_controller: &PackageController,
     settings_window: &SettingsWindow,
     settings_controller: &SettingsController,
+    history_controller: &history_controller::HistoryController,
+    history_window: slint::Weak<HistoryWindow>,
     app_settings: &Arc<RwLock<AppSettings>>,
     app_config: &localocr_core::AppConfig,
     preview: &PreviewController,
@@ -355,6 +588,10 @@ fn wire_main_window(
             schedule_fit_window_to_work_area("LocalOCR · 设置");
         }
     });
+    let history_controller = history_controller.clone();
+    ui.on_history_requested(move || {
+        history_controller.open();
+    });
 
     let weak = ui.as_weak();
     let controller_for_mode = controller.clone();
@@ -384,10 +621,14 @@ fn wire_main_window(
     let config_for_capture = app_config.clone();
     ui.on_capture_requested(move || {
         if let Some(ui) = weak.upgrade() {
-            if !ensure_mode_ready(&ui, &config_for_capture) {
+            if !ensure_mode_ready(&ui, &controller_for_capture, &config_for_capture) {
                 return;
             }
-            capture_flow::start_capture(&ui, &controller_for_capture);
+            capture_flow::start_capture_full(
+                &ui,
+                &controller_for_capture,
+                Some(history_window.clone()),
+            );
         }
     });
 
@@ -398,7 +639,7 @@ fn wire_main_window(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if !ensure_mode_ready(&ui, &config_for_open) {
+        if !ensure_mode_ready(&ui, &controller_for_open, &config_for_open) {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
@@ -419,7 +660,7 @@ fn wire_main_window(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if !ensure_mode_ready(&ui, &config_for_paste) {
+        if !ensure_mode_ready(&ui, &controller_for_paste, &config_for_paste) {
             return;
         }
 
@@ -451,6 +692,7 @@ fn wire_main_window(
     });
 
     let weak = ui.as_weak();
+    let controller_for_copy = controller.clone();
     ui.on_copy_clicked(move || {
         let Some(ui) = weak.upgrade() else {
             return;
@@ -459,11 +701,76 @@ fn wire_main_window(
         if text.is_empty() {
             return;
         }
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-            Ok(()) => ui.set_status_text("识别结果已复制到剪贴板".into()),
+        let table_payload = controller_for_copy.latest_table_payload(&text);
+        let result = if let Some(payload) = &table_payload {
+            paste::set_clipboard_table(&payload.html_fragment, &payload.tsv)
+        } else {
+            paste::set_clipboard_text(&text)
+        };
+        match result {
+            Ok(()) => {
+                controller_for_copy.record_manual_copy(&text);
+                ui.set_status_text(if table_payload.is_some() {
+                    "表格已复制（保留合并格与边框），可直接 Ctrl+V 到 Excel / Word".into()
+                } else {
+                    "识别结果已复制并记入历史".into()
+                });
+            }
             Err(error) => ui.set_status_text(format!("复制失败：{error}").into()),
         }
     });
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        ui.on_copy_table_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let text = ui.get_result_text().to_string();
+            let Some(payload) = controller.latest_table_payload(&text) else {
+                ui.set_status_text(
+                    "当前结果没有可识别的表格结构，请先用「表格」或「智能」模式识别".into(),
+                );
+                return;
+            };
+            match paste::set_clipboard_table(&payload.html_fragment, &payload.tsv) {
+                Ok(()) => {
+                    controller.record_manual_copy(&text);
+                    ui.set_status_text(
+                        "已复制为表格（含合并单元格），在 Excel 或 Word 中 Ctrl+V 即可".into(),
+                    );
+                }
+                Err(error) => ui.set_status_text(format!("表格复制失败：{error}").into()),
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_copy_latex_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let text = ui.get_result_text().to_string();
+            let latex = copy_formats::to_clean_latex(&text);
+            match paste::set_clipboard_text(&latex) {
+                Ok(()) => ui.set_status_text(
+                    "已复制 LaTeX 公式（不含 $$ 符号），在 Word 公式框（Alt+=）中粘贴即可".into(),
+                ),
+                Err(error) => ui.set_status_text(format!("复制 LaTeX 失败：{error}").into()),
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_copy_typst_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let text = ui.get_result_text().to_string();
+            let typst = copy_formats::to_typst_math(&text);
+            match paste::set_clipboard_text(&typst) {
+                Ok(()) => ui.set_status_text(
+                    "已复制 Typst 公式（$ ... $ 格式），可直接粘贴到 Typst 文档".into(),
+                ),
+                Err(error) => ui.set_status_text(format!("复制 Typst 失败：{error}").into()),
+            }
+        });
+    }
 
     let controller_for_export = controller.clone();
     let settings_for_export = Arc::clone(app_settings);
@@ -491,7 +798,7 @@ fn wire_main_window(
             ui.set_status_text("没有可重新识别的图像，请先截屏、打开图片或粘贴截图".into());
             return;
         }
-        if !ensure_mode_ready(&ui, &config_for_retry) {
+        if !ensure_mode_ready(&ui, &controller_for_retry, &config_for_retry) {
             return;
         }
         controller_for_retry.retry_last(selected_mode(&ui));
@@ -553,22 +860,21 @@ fn create_tray(
     ui: &AppWindow,
     worker: &WorkerHandle,
     controller: &AppController,
+    history_controller: &history_controller::HistoryController,
+    history_window: slint::Weak<HistoryWindow>,
 ) -> Result<TrayIcon, Box<dyn std::error::Error>> {
     let tray = TrayIcon::new()?;
     tray.set_tray_image(make_tray_icon());
-    tray.set_tooltip_text("LocalOCR · Ctrl+Alt+O 截屏识别".into());
+    tray.set_tooltip_text("LocalOCR · Ctrl+Alt+O 快速文字 · Ctrl+Alt+H 历史".into());
     let ui_weak = ui.as_weak();
     let tray_weak_for_reset = tray.as_weak();
-    let controller = controller.clone();
+    let controller_for_show = controller.clone();
     tray.on_show_requested(move || {
         if let Some(ui) = ui_weak.upgrade() {
-            ui.window().set_minimized(false);
-            let _ = ui.show();
-            controller.flush_deferred_preview();
-            schedule_fit_window_to_work_area("LocalOCR");
+            show_main_window(&ui, &controller_for_show);
         }
         if let Some(tray) = tray_weak_for_reset.upgrade() {
-            tray.set_tooltip_text("LocalOCR · Ctrl+Alt+O 截屏识别".into());
+            tray.set_tooltip_text("LocalOCR · Ctrl+Alt+O 快速文字 · Ctrl+Alt+H 历史".into());
         }
     });
 
@@ -577,6 +883,40 @@ fn create_tray(
         if let Some(ui) = ui_weak.upgrade() {
             ui.invoke_capture_requested();
         }
+    });
+
+    let ui_weak = ui.as_weak();
+    let controller_for_quick = controller.clone();
+    let history_window_for_quick = history_window.clone();
+    tray.on_quick_capture_requested(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let settings = controller_for_quick.settings_snapshot();
+            trigger_quick_capture(
+                &ui,
+                &controller_for_quick,
+                &settings,
+                Some(history_window_for_quick.clone()),
+            );
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let controller_for_engine = controller.clone();
+    tray.on_engine_capture_requested(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let settings = controller_for_engine.settings_snapshot();
+            trigger_engine_capture(
+                &ui,
+                &controller_for_engine,
+                &settings,
+                Some(history_window.clone()),
+            );
+        }
+    });
+
+    let history_controller = history_controller.clone();
+    tray.on_history_requested(move || {
+        history_controller.open();
     });
 
     let ui_weak = ui.as_weak();
@@ -594,6 +934,69 @@ fn create_tray(
     });
 
     Ok(tray)
+}
+
+fn trigger_quick_capture(
+    ui: &AppWindow,
+    controller: &AppController,
+    settings: &AppSettings,
+    history_window: Option<slint::Weak<HistoryWindow>>,
+) {
+    let config = localocr_core::AppConfig::from_env();
+    if !preflight::text_model_installed(&config.models_dir) {
+        ui.set_status_text("文字模型尚未安装，请在模型中心安装文字快速包（约 31 MB）".into());
+        show_main_window(ui, controller);
+        return;
+    }
+
+    capture_flow::start_capture_with_options(
+        ui,
+        controller,
+        capture_flow::CaptureOptions {
+            initial_mode: "text".to_string(),
+            picker_enabled: false,
+            auto_copy: true,
+            auto_paste: settings.auto_paste_results,
+            keep_hidden_after: true,
+        },
+        settings.clone(),
+        history_window,
+    );
+}
+
+fn trigger_engine_capture(
+    ui: &AppWindow,
+    controller: &AppController,
+    settings: &AppSettings,
+    history_window: Option<slint::Weak<HistoryWindow>>,
+) {
+    let mode_key = if settings.default_engine_mode.trim().is_empty() {
+        "auto"
+    } else {
+        settings.default_engine_mode.as_str()
+    };
+    let mode = RecognitionMode::from_key(mode_key).unwrap_or(RecognitionMode::Auto);
+    let config = localocr_core::AppConfig::from_env();
+    let readiness = preflight::check_mode(mode, &config);
+    if !readiness.ready {
+        ui.set_status_text(format!("无法开始识别：{}", readiness.message).into());
+        show_main_window(ui, controller);
+        return;
+    }
+    let keep_hidden = settings.auto_copy_results || settings.screenshot_quick_return;
+    capture_flow::start_capture_with_options(
+        ui,
+        controller,
+        capture_flow::CaptureOptions {
+            initial_mode: mode.key().to_string(),
+            picker_enabled: true,
+            auto_copy: settings.auto_copy_results,
+            auto_paste: false,
+            keep_hidden_after: keep_hidden,
+        },
+        settings.clone(),
+        history_window,
+    );
 }
 
 fn schedule_fit_window_to_work_area(title: &'static str) {
@@ -662,7 +1065,11 @@ fn refresh_dependency_status(ui: &AppWindow, config: &localocr_core::AppConfig) 
     ui.set_dependency_text(readiness.message.into());
 }
 
-fn ensure_mode_ready(ui: &AppWindow, config: &localocr_core::AppConfig) -> bool {
+fn ensure_mode_ready(
+    ui: &AppWindow,
+    controller: &AppController,
+    config: &localocr_core::AppConfig,
+) -> bool {
     let readiness = preflight::check_mode(selected_mode(ui), config);
     ui.set_dependency_ready(readiness.ready && !readiness.partial);
     ui.set_dependency_text(readiness.message.clone().into());
@@ -670,7 +1077,7 @@ fn ensure_mode_ready(ui: &AppWindow, config: &localocr_core::AppConfig) -> bool 
         return true;
     }
     ui.set_status_text(format!("无法开始识别：{}", readiness.message).into());
-    let _ = ui.show();
+    show_main_window(ui, controller);
     false
 }
 
@@ -744,6 +1151,13 @@ pub(crate) fn apply_result_text(
     let PreparedResultText { text, warnings } = prepared;
     ui.set_result_mode(mode.key().into());
     ui.set_result_text(text.clone().into());
+    ui.set_result_has_table(
+        copy_formats::table_payload_from_document(&result.document).is_some()
+            || copy_formats::table_payload_from_text(&text).is_some(),
+    );
+    ui.set_result_has_formula(
+        mode == RecognitionMode::Formula || document_has_formula(&result.document),
+    );
     ui.set_result_meta(format!("{} · {} ms", result.engine, result.elapsed_ms).into());
     ui.set_warning_text(warnings.join(" · ").into());
     ui.set_status_text(format!("{}完成", mode_label(mode)).into());
@@ -769,4 +1183,12 @@ pub(crate) fn error_message(mode: RecognitionMode, error: &str) -> String {
         }
     };
     format!("{tip}\n\n错误信息：\n{error}")
+}
+
+pub(crate) fn document_has_formula(document: &localocr_core::RecognitionDocument) -> bool {
+    document
+        .pages
+        .iter()
+        .flat_map(|page| page.blocks.iter())
+        .any(|block| matches!(block.content, localocr_core::BlockContent::Formula { .. }))
 }

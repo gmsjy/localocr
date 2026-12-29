@@ -143,22 +143,26 @@ fn recognize_bytes_stream(
         .build()
         .map_err(|error| OcrError::VlmTransport(error.to_string()))?;
     runtime.block_on(async {
+        let timeout_seconds = config.timeout_seconds.max(1);
         let client = Client::builder()
-            .timeout(Duration::from_secs(config.timeout_seconds.max(1)))
+            .connect_timeout(Duration::from_secs(
+                timeout_seconds.min(config.health_timeout_seconds.max(1)),
+            ))
+            .timeout(Duration::from_secs(timeout_seconds))
             .build()?;
         let mut request = client.post(&config.endpoint).json(&body);
         if let Some(api_key) = &config.api_key {
             request = request.bearer_auth(api_key);
         }
 
+        let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
+        tokio::pin!(deadline);
         let response = tokio::select! {
             biased;
             () = wait_for_cancellation(cancellation) => return Err(OcrError::Cancelled),
+            () = &mut deadline => return Err(vlm_timeout_error(timeout_seconds)),
             response = request.send() => response.map_err(|error| {
-                OcrError::VlmTransport(format!(
-                    "{error}. Start a local llama-server at {} or set LOCALOCR_VLM_URL",
-                    config.endpoint
-                ))
+                map_vlm_transport_error(error, timeout_seconds, &config.endpoint)
             })?,
         };
         let status = response.status();
@@ -166,7 +170,10 @@ fn recognize_bytes_stream(
             let payload = tokio::select! {
                 biased;
                 () = wait_for_cancellation(cancellation) => return Err(OcrError::Cancelled),
-                payload = response.text() => payload?,
+                () = &mut deadline => return Err(vlm_timeout_error(timeout_seconds)),
+                payload = response.text() => payload.map_err(|error| {
+                    map_vlm_transport_error(error, timeout_seconds, &config.endpoint)
+                })?,
             };
             return Err(OcrError::VlmHttp {
                 status: status.as_u16(),
@@ -184,12 +191,15 @@ fn recognize_bytes_stream(
             let next = tokio::select! {
                 biased;
                 () = wait_for_cancellation(cancellation) => return Err(OcrError::Cancelled),
+                () = &mut deadline => return Err(vlm_timeout_error(timeout_seconds)),
                 next = stream.next() => next,
             };
             let Some(chunk) = next else {
                 break;
             };
-            let chunk = chunk?;
+            let chunk = chunk.map_err(|error| {
+                map_vlm_transport_error(error, timeout_seconds, &config.endpoint)
+            })?;
             raw.extend_from_slice(&chunk);
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(position) = buffer.find('\n') {
@@ -268,6 +278,24 @@ fn check_cancelled(cancellation: &OcrCancellationToken) -> Result<(), OcrError> 
         Err(OcrError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+fn vlm_timeout_error(timeout_seconds: u64) -> OcrError {
+    OcrError::Timeout(format!("VLM 请求超过 {timeout_seconds} 秒未完成"))
+}
+
+fn map_vlm_transport_error(
+    error: reqwest::Error,
+    timeout_seconds: u64,
+    endpoint: &str,
+) -> OcrError {
+    if error.is_timeout() {
+        vlm_timeout_error(timeout_seconds)
+    } else {
+        OcrError::VlmTransport(format!(
+            "{error}. Start a local llama-server at {endpoint} or set LOCALOCR_VLM_URL"
+        ))
     }
 }
 
@@ -539,5 +567,72 @@ mod tests {
         let _ = release_tx.send(());
         server.join().unwrap();
         requester.join().unwrap();
+    }
+
+    #[test]
+    fn timeout_cuts_off_an_active_sse_stream() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = socket.read(&mut request);
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            if socket.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+            for _ in 0..100 {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+                if socket
+                    .write_all(chunk.as_bytes())
+                    .and_then(|_| socket.flush())
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let config = VlmConfig {
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            model: "test".into(),
+            api_key: None,
+            timeout_seconds: 1,
+            max_tokens: 16,
+            text_prompt: "OCR:".into(),
+            formula_prompt: "Formula Recognition:".into(),
+            table_prompt: "Table Recognition:".into(),
+            handwriting_prompt: "OCR:".into(),
+            managed_startup: false,
+            health_timeout_seconds: 5,
+            gpu_layers: None,
+            threads: None,
+            image_max_side: 2048,
+            image_max_pixels: 4_000_000,
+        };
+        let started = Instant::now();
+        let result = super::recognize_image_stream(
+            RecognitionMode::Formula,
+            &RgbImage::from_pixel(1, 1, Rgb([255, 255, 255])),
+            &config,
+            &OcrCancellationToken::new(),
+            &mut |_| {},
+        );
+        let elapsed = started.elapsed();
+        let _ = stop_tx.send(());
+        let _ = server.join();
+        assert!(
+            matches!(result, Err(OcrError::Timeout(_))),
+            "expected timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(2),
+            "elapsed: {elapsed:?}"
+        );
     }
 }

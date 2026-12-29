@@ -1,4 +1,4 @@
-import { Button, ScrollView, TextEdit } from "std-widgets.slint";
+import { Button, ScrollView, TextEdit, LineEdit, ListView } from "std-widgets.slint";
 
 component ModeButton inherits FocusScope {
     in property <string> title;
@@ -237,6 +237,107 @@ component ConfirmDelete inherits HorizontalLayout {
     }
 }
 
+component HotkeyRow inherits Rectangle {
+    in property <int> slot;
+    in property <string> title;
+    in property <string> shortcut;
+    in property <bool> listening;
+    callback begin-record();
+    callback listening-changed-cancel();
+    callback key-combo(string);
+
+    height: 50px;
+    border-radius: 10px;
+    background: listening ? #EFF6FF : #F8FAFC;
+    border-width: 1px;
+    border-color: listening ? #3B82F6 : #E2E8F0;
+
+    focus-scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            let t = event.text;
+            if (t == Key.Escape) {
+                root.listening-changed-cancel();
+                return accept;
+            }
+            if (t == Key.Control || t == Key.Shift || t == Key.Alt || t == Key.Meta ||
+                t == "\u{16}" || t == "\u{15}" || t == "\u{18}" || t == Key.AltGr || t == Key.CapsLock) {
+                return accept;
+            }
+            if (t == Key.Tab) { return reject; }
+            let key = t == Key.Space ? "Space" :
+                      t == Key.Return ? "Enter" :
+                      t == Key.UpArrow ? "Up" :
+                      t == Key.DownArrow ? "Down" :
+                      t == Key.LeftArrow ? "Left" :
+                      t == Key.RightArrow ? "Right" :
+                      t == Key.Delete ? "Delete" :
+                      t == Key.Insert ? "Insert" :
+                      t == Key.Home ? "Home" :
+                      t == Key.End ? "End" :
+                      t == Key.PageUp ? "PageUp" :
+                      t == Key.PageDown ? "PageDown" :
+                      t == "\u{F731}" ? "PrintScreen" :
+                      t.to-uppercase();
+            if (key == "" || key == "BACKTAB" || (event.modifiers.control && key == "TAB")) {
+                return accept;
+            }
+            let prefix = (event.modifiers.control ? "Ctrl+" : "") +
+                         (event.modifiers.alt ? "Alt+" : "") +
+                         (event.modifiers.shift ? "Shift+" : "") +
+                         (event.modifiers.meta ? "Win+" : "");
+            root.key-combo(prefix + key);
+            return accept;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+
+        Text {
+            text: root.title;
+            color: #1E293B;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            width: 132px;
+        }
+
+        Text {
+            text: root.listening ? "请按下新的组合键（Esc 取消）…" : root.shortcut;
+            color: root.listening ? #2563EB : #0F172A;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        Button {
+            text: root.listening ? "取消" : "修改";
+            width: 74px;
+            clicked => {
+                if (root.listening) {
+                    root.listening-changed-cancel();
+                } else {
+                    root.begin-record();
+                }
+            }
+        }
+    }
+
+    
+
+    public function request-focus() {
+        focus-scope.focus();
+    }
+}
+
 export component AppWindow inherits Window {
     title: "LocalOCR";
     preferred-width: 1280px;
@@ -244,10 +345,12 @@ export component AppWindow inherits Window {
     min-width: 1024px;
     min-height: 600px;
     default-font-family: "Microsoft YaHei UI";
-    background: #F4F6FA;
+    in-out property <color> window-bg: #F4F6FA;
+    background: root.window-bg;
 
     in-out property <string> selected-mode: "text";
     in-out property <bool> busy: false;
+    in-out property <bool> cancelling: false;
     in-out property <bool> has-image: false;
     in-out property <bool> has-preview: false;
     in-out property <image> preview;
@@ -268,17 +371,23 @@ export component AppWindow inherits Window {
     in-out property <bool> preview-fit-page: false;
     in-out property <bool> preview-rendering: false;
     in-out property <string> result-mode: "";
+    in-out property <bool> result-has-table: false;
+    in-out property <bool> result-has-formula: false;
     in-out property <int> result-pane: 0;
     in-out property <bool> confirm-clear: false;
 
     callback mode-selected(string);
     callback model-center-requested();
     callback settings-requested();
+    callback history-requested();
     callback capture-requested();
     callback open-clicked();
     callback paste-clicked();
     callback cancel-clicked();
     callback copy-clicked();
+    callback copy-table-clicked();
+    callback copy-latex-clicked();
+    callback copy-typst-clicked();
     callback export-clicked();
     callback clear-clicked();
     callback retry-requested();
@@ -345,6 +454,13 @@ export component AppWindow inherits Window {
 
                 Rectangle {
                     horizontal-stretch: 1;
+                }
+
+                Button {
+                    text: "历史记录";
+                    clicked => {
+                        root.history-requested();
+                    }
                 }
 
                 Button {
@@ -675,7 +791,8 @@ export component AppWindow inherits Window {
                                     }
 
                                     if root.busy : Button {
-                                        text: "取消任务";
+                                        text: root.cancelling ? "正在取消…" : "取消任务";
+                                        enabled: !root.cancelling;
                                         clicked => {
                                             root.confirm-clear = false;
                                             root.cancel-clicked();
@@ -914,28 +1031,64 @@ export component AppWindow inherits Window {
                                     placeholder-text: "识别结果会显示在这里，可直接编辑；也可以切换到“整页预览”查看排版效果。";
                                 }
 
-                                HorizontalLayout {
-                                    height: 34px;
-                                    spacing: 8px;
+                                VerticalLayout {
+                                    vertical-stretch: 0;
+                                    spacing: 6px;
 
-                                    Rectangle {
-                                        horizontal-stretch: 1;
-                                    }
-
-                                    Button {
-                                        text: "导出";
-                                        enabled: !root.busy && root.has-export;
-                                        clicked => {
-                                            root.export-clicked();
+                                    if root.result-has-table || root.result-has-formula : HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 6px;
+                                        Button {
+                                            text: "表格粘贴 Excel/Word";
+                                            visible: root.result-has-table;
+                                            enabled: !root.busy;
+                                            primary: root.result-has-table && !root.result-has-formula;
+                                            clicked => { root.copy-table-clicked(); }
                                         }
+                                        Button {
+                                            text: "复制 LaTeX 公式";
+                                            visible: root.result-has-formula;
+                                            enabled: !root.busy;
+                                            clicked => { root.copy-latex-clicked(); }
+                                        }
+                                        Button {
+                                            text: "复制 Typst 公式";
+                                            visible: root.result-has-formula;
+                                            enabled: !root.busy;
+                                            clicked => { root.copy-typst-clicked(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
                                     }
 
-                                    Button {
-                                        text: "复制结果";
-                                        primary: true;
-                                        enabled: !root.busy && root.result-text != "";
-                                        clicked => {
-                                            root.copy-clicked();
+                                    HorizontalLayout {
+                                        height: 34px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.result-has-table
+                                                ? "Ctrl+T 复制表格 · 可直接 Ctrl+V 到 Excel / Word"
+                                                : root.result-has-formula
+                                                    ? "Ctrl+L 复制 LaTeX · Ctrl+Shift+Y 复制 Typst"
+                                                    : "";
+                                            color: #2563EB;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Button {
+                                            text: "导出";
+                                            enabled: !root.busy && root.has-export;
+                                            clicked => {
+                                                root.export-clicked();
+                                            }
+                                        }
+                                        Button {
+                                            text: root.result-has-table ? "复制表格" : "复制结果";
+                                            primary: true;
+                                            enabled: !root.busy && root.result-text != "";
+                                            clicked => {
+                                                if (root.result-has-table) { root.copy-table-clicked(); } else { root.copy-clicked(); }
+                                            }
                                         }
                                     }
                                 }
@@ -958,14 +1111,18 @@ export component AppWindow inherits Window {
 }
 
 export component CaptureOverlay inherits Window {
+    title: "LocalOCR 截图选区";
     no-frame: true;
     always-on-top: true;
-      background: #ff000000;
+    background: #000000FF;
     forward-focus: key-handler;
 
     in property <image> frame-image;
     in property <string> monitor-name;
     in property <float> pixel-scale: 1.0;
+    in-out property <string> chosen-mode: "text";
+    in property <bool> picker-enabled: false;
+    in property <string> capture-hint: "拖拽后松开即识别 · 右键或 Esc 取消";
     in-out property <length> selection-x: 0px;
     in-out property <length> selection-y: 0px;
     in-out property <length> selection-width: 0px;
@@ -996,6 +1153,13 @@ export component CaptureOverlay inherits Window {
                     );
                 }
                 accept
+            } else if (root.picker-enabled && !event.modifiers.control && !event.modifiers.alt) {
+                if event.text == "1" { root.chosen-mode = "text"; accept }
+                else if event.text == "2" { root.chosen-mode = "auto"; accept }
+                else if event.text == "3" { root.chosen-mode = "formula"; accept }
+                else if event.text == "4" { root.chosen-mode = "table"; accept }
+                else if event.text == "5" { root.chosen-mode = "handwriting"; accept }
+                else { reject }
             } else {
                 reject
             }
@@ -1014,12 +1178,20 @@ export component CaptureOverlay inherits Window {
         height: 100%;
     }
 
+    if !root.has-selection : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #00000055;
+    }
+
     if root.has-selection : Rectangle {
         x: 0px;
         y: 0px;
         width: 100%;
         height: max(0px, root.selection-y);
-        background: #66000000;
+        background: #00000099;
     }
 
     if root.has-selection : Rectangle {
@@ -1027,7 +1199,7 @@ export component CaptureOverlay inherits Window {
         y: root.selection-y + root.selection-height;
         width: 100%;
         height: max(0px, parent.height - root.selection-y - root.selection-height);
-        background: #66000000;
+        background: #00000099;
     }
 
     if root.has-selection : Rectangle {
@@ -1035,7 +1207,7 @@ export component CaptureOverlay inherits Window {
         y: root.selection-y;
         width: max(0px, root.selection-x);
         height: root.selection-height;
-        background: #66000000;
+        background: #00000099;
     }
 
     if root.has-selection : Rectangle {
@@ -1043,7 +1215,7 @@ export component CaptureOverlay inherits Window {
         y: root.selection-y;
         width: max(0px, parent.width - root.selection-x - root.selection-width);
         height: root.selection-height;
-        background: #66000000;
+        background: #00000099;
     }
 
     if root.has-selection : Rectangle {
@@ -1064,6 +1236,7 @@ export component CaptureOverlay inherits Window {
         mouse-cursor: crosshair;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                key-handler.focus();
                 root.selection-x = self.mouse-x;
                 root.selection-y = self.mouse-y;
                 root.selection-width = 0px;
@@ -1075,6 +1248,24 @@ export component CaptureOverlay inherits Window {
                 root.selection-y = min(root.pressed-y, self.mouse-y);
                 root.selection-width = max(root.pressed-x, self.mouse-x) - root.selection-x;
                 root.selection-height = max(root.pressed-y, self.mouse-y) - root.selection-y;
+            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                root.selection-x = min(root.pressed-x, self.mouse-x);
+                root.selection-y = min(root.pressed-y, self.mouse-y);
+                root.selection-width = max(root.pressed-x, self.mouse-x) - root.selection-x;
+                root.selection-height = max(root.pressed-y, self.mouse-y) - root.selection-y;
+                if (root.has-selection) {
+                    root.selection-committed(
+                        root.selection-x,
+                        root.selection-y,
+                        root.selection-width,
+                        root.selection-height
+                    );
+                } else {
+                    root.selection-width = 0px;
+                    root.selection-height = 0px;
+                }
+            } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.cancelled();
             }
         }
     }
@@ -1082,12 +1273,19 @@ export component CaptureOverlay inherits Window {
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: 18px;
-        width: min(parent.width - 24px, 760px);
-        height: 50px;
+        width: min(parent.width - 24px, root.picker-enabled ? 1020px : 780px);
+        height: 58px;
         border-radius: 14px;
-        background: #F2FFFFFF;
+        background: #FFFFFFF2;
         border-width: 1px;
         border-color: #CBD5E1;
+
+        TouchArea {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+        }
 
         HorizontalLayout {
             padding-left: 14px;
@@ -1100,14 +1298,18 @@ export component CaptureOverlay inherits Window {
                 spacing: 1px;
 
                 Text {
-                    text: "在 " + monitor-name + " 上拖拽选择识别区域";
+                    text: root.chosen-mode == "text" ? "文字秒识别 · 松手即复制" :
+                          root.chosen-mode == "auto" ? "智能识别 · 自动路由纯文字与复杂内容" :
+                          root.chosen-mode == "formula" ? "公式识别 · 输出 LaTeX" :
+                          root.chosen-mode == "table" ? "表格识别 · 还原结构化表格" :
+                          "手写识别 · 自然手写内容";
                     color: #0F172A;
                     font-size: 13px;
                     font-weight: 600;
                 }
 
                 Text {
-                    text: has-selection ? selection-size : "重新拖拽可重新选择区域";
+                    text: has-selection ? selection-size + " · Enter 也可确认" : root.capture-hint;
                     color: #64748B;
                     font-size: 11px;
                 }
@@ -1115,6 +1317,32 @@ export component CaptureOverlay inherits Window {
 
             Rectangle {
                 horizontal-stretch: 1;
+            }
+
+            if root.picker-enabled : Button {
+                text: "1 文字";
+                primary: root.chosen-mode == "text";
+                clicked => { root.chosen-mode = "text"; key-handler.focus(); }
+            }
+            if root.picker-enabled : Button {
+                text: "2 智能";
+                primary: root.chosen-mode == "auto";
+                clicked => { root.chosen-mode = "auto"; key-handler.focus(); }
+            }
+            if root.picker-enabled : Button {
+                text: "3 公式";
+                primary: root.chosen-mode == "formula";
+                clicked => { root.chosen-mode = "formula"; key-handler.focus(); }
+            }
+            if root.picker-enabled : Button {
+                text: "4 表格";
+                primary: root.chosen-mode == "table";
+                clicked => { root.chosen-mode = "table"; key-handler.focus(); }
+            }
+            if root.picker-enabled : Button {
+                text: "5 手写";
+                primary: root.chosen-mode == "handwriting";
+                clicked => { root.chosen-mode = "handwriting"; key-handler.focus(); }
             }
 
             Button {
@@ -1155,6 +1383,9 @@ export component TrayIcon inherits SystemTrayIcon {
 
     callback show-requested();
     callback capture-requested();
+    callback quick-capture-requested();
+    callback engine-capture-requested();
+    callback history-requested();
     callback quit-requested();
 
     clicked => {
@@ -1170,9 +1401,23 @@ export component TrayIcon inherits SystemTrayIcon {
         }
 
         MenuItem {
-            title: "截屏识别";
+            title: "快速文字截图";
             activated => {
-                capture-requested();
+                quick-capture-requested();
+            }
+        }
+
+        MenuItem {
+            title: "选引擎截屏";
+            activated => {
+                engine-capture-requested();
+            }
+        }
+
+        MenuItem {
+            title: "历史与剪贴板";
+            activated => {
+                history-requested();
             }
         }
 
@@ -1820,7 +2065,16 @@ export component SettingsWindow inherits Window {
     default-font-family: "Microsoft YaHei UI";
     background: #F4F6FA;
 
-    in-out property <int> hotkey-index: 0;
+    in-out property <int> window-bg-pulse: 0;
+    in-out property <string> quick-hotkey-text: "Ctrl+Alt+O";
+    in-out property <string> engine-hotkey-text: "Ctrl+Shift+O";
+    in-out property <string> history-hotkey-text: "Ctrl+Alt+H";
+    in-out property <int> listening-slot: -1;
+    in-out property <int> default-engine-index: 1;
+    in-out property <int> auto-copy-index: 0;
+    in-out property <int> auto-paste-index: 1;
+    in-out property <int> record-clipboard-index: 1;
+    in-out property <int> history-limit-index: 2;
     in-out property <int> idle-index: 3;
     in-out property <int> threads-index: 0;
     in-out property <int> gpu-index: 0;
@@ -1833,7 +2087,13 @@ export component SettingsWindow inherits Window {
     in-out property <int> settings-tab: 0;
     in-out property <string> status-text: "";
 
-    callback hotkey-selected(int);
+    callback shortcut-recorded(int, string);
+    callback default-engine-selected(int);
+    callback auto-copy-selected(int);
+    callback auto-paste-selected(int);
+    callback record-clipboard-selected(int);
+    callback history-limit-selected(int);
+    callback open-history-requested();
     callback idle-selected(int);
     callback threads-selected(int);
     callback gpu-selected(int);
@@ -1886,19 +2146,28 @@ export component SettingsWindow inherits Window {
             spacing: 8px;
 
             PreviewTab {
-                title: "基础";
-                width: 86px;
+                title: "快捷键与识别";
+                width: 132px;
                 item-index: 0;
-                item-count: 2;
+                item-count: 3;
                 active: root.settings-tab == 0;
                 clicked => { root.settings-tab = 0; }
             }
 
             PreviewTab {
+                title: "历史与后台";
+                width: 112px;
+                item-index: 1;
+                item-count: 3;
+                active: root.settings-tab == 2;
+                clicked => { root.settings-tab = 2; }
+            }
+
+            PreviewTab {
                 title: "高级 · VLM";
                 width: 118px;
-                item-index: 1;
-                item-count: 2;
+                item-index: 2;
+                item-count: 3;
                 active: root.settings-tab == 1;
                 clicked => { root.settings-tab = 1; }
             }
@@ -1908,7 +2177,7 @@ export component SettingsWindow inherits Window {
             }
 
             Text {
-                text: root.settings-tab == 0 ? "截屏、快速复制、空闲释放与默认导出" : "仅影响公式、表格和手写模式";
+                text: root.settings-tab == 0 ? "三个独立快捷键与默认引擎" : root.settings-tab == 2 ? "历史记录、剪贴板隐私与后台常驻" : "仅影响公式、表格和手写模式";
                 color: #64748B;
                 font-size: 12px;
                 vertical-alignment: center;
@@ -1937,44 +2206,99 @@ export component SettingsWindow inherits Window {
                 spacing: 10px;
 
                 Text {
-                    text: "全局截屏快捷键";
+                    text: "全局快捷键（点击“修改”后直接按键录入）";
                     color: #0F172A;
                     font-size: 15px;
                     font-weight: 600;
                 }
 
                 Text {
-                    text: "按下后冻结全部显示器画面并进入框选。若组合键已被其他程序占用，会保留原设置。";
+                    text: "快速文字永远走轻量 OCR，不受主窗口当前模式影响；三个快捷键互不冲突且被占用时自动保留原设置。";
                     color: #64748B;
                     font-size: 12px;
                     wrap: word-wrap;
                 }
 
+                row0 := HotkeyRow {
+                    slot: 0;
+                    title: "快速文字截图";
+                    shortcut: root.quick-hotkey-text;
+                    listening: root.listening-slot == 0;
+                    begin-record => {
+                        root.listening-slot = 0;
+                        row0.request-focus();
+                    }
+                    key-combo(combo) => {
+                        root.listening-slot = -1;
+                        root.shortcut-recorded(0, combo);
+                    }
+                    listening-changed-cancel => {
+                        root.listening-slot = -1;
+                    }
+                }
+
+                row1 := HotkeyRow {
+                    slot: 1;
+                    title: "选引擎截图";
+                    shortcut: root.engine-hotkey-text;
+                    listening: root.listening-slot == 1;
+                    begin-record => {
+                        root.listening-slot = 1;
+                        row1.request-focus();
+                    }
+                    key-combo(combo) => {
+                        root.listening-slot = -1;
+                        root.shortcut-recorded(1, combo);
+                    }
+                    listening-changed-cancel => {
+                        root.listening-slot = -1;
+                    }
+                }
+
+                row2 := HotkeyRow {
+                    slot: 2;
+                    title: "历史与剪贴板面板";
+                    shortcut: root.history-hotkey-text;
+                    listening: root.listening-slot == 2;
+                    begin-record => {
+                        root.listening-slot = 2;
+                        row2.request-focus();
+                    }
+                    key-combo(combo) => {
+                        root.listening-slot = -1;
+                        root.shortcut-recorded(2, combo);
+                    }
+                    listening-changed-cancel => {
+                        root.listening-slot = -1;
+                    }
+                }
+
+                Text {
+                    text: "选引擎截图顶栏按键：1 文字 · 2 智能 · 3 公式 · 4 表格 · 5 手写";
+                    color: #2563EB;
+                    font-size: 12px;
+                }
+
+                Text {
+                    text: "选引擎截图的默认引擎";
+                    color: #475569;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+
                 HorizontalLayout {
-                    spacing: 8px;
-
-                    ChoiceButton {
-                        title: "Ctrl+Alt+O";
-                        active: root.hotkey-index == 0;
-                        clicked => { root.hotkey-index = 0; root.hotkey-selected(0); }
-                    }
-
-                    ChoiceButton {
-                        title: "Ctrl+Shift+O";
-                        active: root.hotkey-index == 1;
-                        clicked => { root.hotkey-index = 1; root.hotkey-selected(1); }
-                    }
-
-                    ChoiceButton {
-                        title: "Alt+Shift+O";
-                        active: root.hotkey-index == 2;
-                        clicked => { root.hotkey-index = 2; root.hotkey-selected(2); }
-                    }
+                    spacing: 6px;
+                    ChoiceButton { title: "文字"; width: 72px; active: root.default-engine-index == 0; clicked => { root.default-engine-index = 0; root.default-engine-selected(0); } }
+                    ChoiceButton { title: "智能"; width: 72px; active: root.default-engine-index == 1; clicked => { root.default-engine-index = 1; root.default-engine-selected(1); } }
+                    ChoiceButton { title: "公式"; width: 72px; active: root.default-engine-index == 2; clicked => { root.default-engine-index = 2; root.default-engine-selected(2); } }
+                    ChoiceButton { title: "表格"; width: 72px; active: root.default-engine-index == 3; clicked => { root.default-engine-index = 3; root.default-engine-selected(3); } }
+                    ChoiceButton { title: "手写"; width: 72px; active: root.default-engine-index == 4; clicked => { root.default-engine-index = 4; root.default-engine-selected(4); } }
+                    Rectangle { horizontal-stretch: 1; }
                 }
             }
         }
 
-        if root.settings-tab == 0 : Rectangle {
+        if root.settings-tab == 2 : Rectangle {
             vertical-stretch: 0;
             border-radius: 14px;
             background: #FFFFFF;
@@ -1986,14 +2310,14 @@ export component SettingsWindow inherits Window {
                 spacing: 10px;
 
                 Text {
-                    text: "截屏快速返回";
+                    text: "识别结果自动处理";
                     color: #0F172A;
                     font-size: 15px;
                     font-weight: 600;
                 }
 
                 Text {
-                    text: "主窗口隐藏时，公式、表格和手写模式通过全局快捷键截屏，识别完成后自动复制结果并返回原窗口，不弹出主窗口。识别失败或关闭此选项时显示主窗口。";
+                    text: "快速文字截图默认开启自动复制并保持主窗口隐藏。开启“自动粘贴回原软件”后，会在识别完成后直接把文字粘贴回按快捷键前的软件。";
                     color: #64748B;
                     font-size: 12px;
                     wrap: word-wrap;
@@ -2001,24 +2325,22 @@ export component SettingsWindow inherits Window {
 
                 HorizontalLayout {
                     spacing: 8px;
+                    Text { text: "自动复制结果"; width: 120px; color: #475569; font-size: 13px; vertical-alignment: center; }
+                    ChoiceButton { title: "开启"; active: root.auto-copy-index == 0; clicked => { root.auto-copy-index = 0; root.auto-copy-selected(0); } }
+                    ChoiceButton { title: "关闭"; active: root.auto-copy-index == 1; clicked => { root.auto-copy-index = 1; root.auto-copy-selected(1); } }
+                }
 
-                    ChoiceButton {
-                        title: "自动复制并返回";
-                        width: 160px;
-                        active: root.quick-return-index == 0;
-                        clicked => { root.quick-return-index = 0; root.quick-return-selected(0); }
-                    }
-
-                    ChoiceButton {
-                        title: "显示主窗口";
-                        active: root.quick-return-index == 1;
-                        clicked => { root.quick-return-index = 1; root.quick-return-selected(1); }
-                    }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "自动粘贴回原软件"; width: 120px; color: #475569; font-size: 13px; vertical-alignment: center; }
+                    ChoiceButton { title: "开启"; width: 88px; active: root.auto-paste-index == 0; clicked => { root.auto-paste-index = 0; root.auto-paste-selected(0); } }
+                    ChoiceButton { title: "关闭"; width: 88px; active: root.auto-paste-index == 1; clicked => { root.auto-paste-index = 1; root.auto-paste-selected(1); } }
+                    Rectangle { horizontal-stretch: 1; }
                 }
             }
         }
 
-        if root.settings-tab == 0 : Rectangle {
+        if root.settings-tab == 2 : Rectangle {
             vertical-stretch: 0;
             border-radius: 14px;
             background: #FFFFFF;
@@ -2030,14 +2352,14 @@ export component SettingsWindow inherits Window {
                 spacing: 10px;
 
                 Text {
-                    text: "文字截屏快速复制";
+                    text: "历史与剪贴板管理";
                     color: #0F172A;
                     font-size: 15px;
                     font-weight: 600;
                 }
 
                 Text {
-                    text: "主窗口隐藏时，文字模式通过全局快捷键截屏，识别完成后先复制到剪贴板并保持主窗口隐藏；整页预览会推迟到打开主窗口或点击托盘图标后再渲染。";
+                    text: "OCR 结果会自动保存文字与原图，方便在历史面板一键换引擎重识。外部剪贴板监听默认关闭，避免记录密码等敏感内容。";
                     color: #64748B;
                     font-size: 12px;
                     wrap: word-wrap;
@@ -2045,24 +2367,26 @@ export component SettingsWindow inherits Window {
 
                 HorizontalLayout {
                     spacing: 8px;
+                    Text { text: "记录外部复制的文字"; width: 136px; color: #475569; font-size: 13px; vertical-alignment: center; }
+                    ChoiceButton { title: "关闭（推荐）"; width: 120px; active: root.record-clipboard-index == 1; clicked => { root.record-clipboard-index = 1; root.record-clipboard-selected(1); } }
+                    ChoiceButton { title: "开启"; width: 88px; active: root.record-clipboard-index == 0; clicked => { root.record-clipboard-index = 0; root.record-clipboard-selected(0); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
 
-                    ChoiceButton {
-                        title: "自动复制并隐藏";
-                        width: 160px;
-                        active: root.text-quick-copy-index == 0;
-                        clicked => { root.text-quick-copy-index = 0; root.text-quick-copy-selected(0); }
-                    }
-
-                    ChoiceButton {
-                        title: "显示结果窗口";
-                        active: root.text-quick-copy-index == 1;
-                        clicked => { root.text-quick-copy-index = 1; root.text-quick-copy-selected(1); }
-                    }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "历史留存条数（收藏不受限）"; width: 176px; color: #475569; font-size: 13px; vertical-alignment: center; }
+                    ChoiceButton { title: "50"; width: 56px; active: root.history-limit-index == 0; clicked => { root.history-limit-index = 0; root.history-limit-selected(0); } }
+                    ChoiceButton { title: "100"; width: 56px; active: root.history-limit-index == 1; clicked => { root.history-limit-index = 1; root.history-limit-selected(1); } }
+                    ChoiceButton { title: "200"; width: 56px; active: root.history-limit-index == 2; clicked => { root.history-limit-index = 2; root.history-limit-selected(2); } }
+                    ChoiceButton { title: "500"; width: 56px; active: root.history-limit-index == 3; clicked => { root.history-limit-index = 3; root.history-limit-selected(3); } }
+                    Button { text: "打开历史面板"; clicked => { root.open-history-requested(); } }
+                    Rectangle { horizontal-stretch: 1; }
                 }
             }
         }
 
-        if root.settings-tab == 0 : Rectangle {
+        if root.settings-tab == 2 : Rectangle {
             vertical-stretch: 0;
             border-radius: 14px;
             background: #FFFFFF;
@@ -2081,7 +2405,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 Text {
-                    text: "识别完成后经过该宽限期退出 Worker，释放文字模型内存。VLM 子进程仍按独立空闲时间释放，可用 LOCALOCR_VLM_IDLE_SECONDS 调整。";
+                    text: "识别完成后经过该宽限期退出 Worker，释放文字模型内存。VLM 子进程默认空闲 180 秒释放，可用 LOCALOCR_VLM_IDLE_SECONDS 调整。";
                     color: #64748B;
                     font-size: 12px;
                     wrap: word-wrap;
@@ -2135,7 +2459,7 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        if root.settings-tab == 0 : Rectangle {
+        if root.settings-tab == 2 : Rectangle {
             vertical-stretch: 0;
             border-radius: 14px;
             background: #FFFFFF;
@@ -2242,7 +2566,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 Text {
-                    text: "线程数仅影响公式、表格和手写模式。启用 GPU 层数时优先使用已安装的 Vulkan 运行时；集成显卡建议先保持仅 CPU。";
+                    text: "线程数仅影响公式、表格和手写模式。启用 GPU 层数时优先使用已安装的 Vulkan 运行时；集成显卡可试 -ngl 20 部分卸载（实测与全卸载接近）；VLM 服务默认保留 180 秒避免重复冷加载。";
                     color: #64748B;
                     font-size: 12px;
                     wrap: word-wrap;
@@ -2302,16 +2626,24 @@ export component SettingsWindow inherits Window {
                     }
 
                     ChoiceButton {
-                        title: "全部层 (-ngl 99)";
-                        width: 150px;
+                        title: "部分层 (-ngl 20)";
+                        width: 145px;
                         active: root.gpu-index == 1;
                         clicked => { root.gpu-index = 1; root.gpu-selected(1); }
+                    }
+
+                    ChoiceButton {
+                        title: "全部层 (-ngl 99)";
+                        width: 150px;
+                        active: root.gpu-index == 2;
+                        clicked => { root.gpu-index = 2; root.gpu-selected(2); }
                     }
                 }
             }
         }
 
-        if root.settings-tab == 0 : Rectangle {
+
+        if root.settings-tab == 1 : Rectangle {
             vertical-stretch: 0;
             border-radius: 14px;
             background: #FFFFFF;
@@ -2365,17 +2697,592 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    }
 
+    Text {
+        height: 24px;
+        text: root.status-text;
+        color: #475569;
+        font-size: 12px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+}
+}
+export struct HistoryRow {
+    id: string,
+    preview: string,
+    mode-label: string,
+    time-label: string,
+    pinned: bool,
+    is-ocr: bool,
+    has-image: bool,
+}
+
+component HistoryFilterTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    width: 96px;
+    height: 34px;
+    horizontal-stretch: 0;
+    border-radius: 8px;
+    background: active ? #2563EB : touch.has-hover ? #E2E8F0 : #F1F5F9;
+
+    Text {
+        text: root.label;
+        color: root.active ? #FFFFFF : #334155;
+        font-size: 13px;
+        font-weight: root.active ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component HistoryWindow inherits Window {
+    title: "LocalOCR · 历史与剪贴板";
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    min-width: 860px;
+    min-height: 560px;
+    default-font-family: "Microsoft YaHei UI";
+    in-out property <color> window-bg: #F4F6FA;
+    background: root.window-bg;
+    forward-focus: nav-scope;
+
+    in-out property <[HistoryRow]> rows: [];
+    in-out property <int> selected-index: -1;
+    in-out property <string> selected-id: "";
+    in-out property <string> detail-text: "";
+    in-out property <string> detail-original-text: "";
+    in-out property <string> selected-meta: "";
+    in-out property <string> selected-mode-key: "";
+    in-out property <bool> selected-has-table: false;
+    in-out property <bool> selected-has-formula: false;
+    in-out property <image> selected-image;
+    in-out property <bool> selected-has-image: false;
+    in-out property <bool> selected-pinned: false;
+    in-out property <bool> selected-can-rerun: false;
+    in-out property <bool> detail-focused: false;
+    in-out property <string> query: "";
+    in-out property <int> filter-index: 0;
+    in-out property <string> count-label: "";
+    in-out property <bool> paused: false;
+    in-out property <string> status-text: "";
+    in-out property <int> confirm-clear: 0;
+    in-out property <int> search-focus-pulse: 0;
+    in-out property <int> nav-focus-pulse: 0;
+
+    callback query-changed(string);
+    callback filter-changed(int);
+    callback row-selected(int);
+    callback paste-selected();
+    callback copy-selected();
+    callback copy-table-selected();
+    callback copy-latex-selected();
+    callback copy-typst-selected();
+    callback toggle-pin-selected();
+    callback delete-selected();
+    callback save-text(string);
+    callback rerun-selected(string);
+    callback clear-unpinned();
+    callback clear-all();
+    callback toggle-pause();
+    callback hide-requested();
+    callback open-settings-requested();
+
+    function select-row(index: int) {
+        if (index < 0 || index >= root.rows.length) {
+            return;
+        }
+        root.selected-index = index;
+        root.row-selected(index);
+        if ((index * 1px) * 72 < -history-list.content-y) {
+            history-list.content-y = -index * 72px;
+        } else if (index * 72px + 72px > -history-list.content-y + history-list.height) {
+            history-list.content-y = min(0px, -(index * 72px + 72px - history-list.visible-height));
+        }
+    }
+
+    function handle-nav-key(event: KeyEvent) -> EventResult {
+        if (event.text == Key.Escape) {
+            root.confirm-clear = 0;
+            root.hide-requested();
+            return accept;
+        } else if (event.text == Key.UpArrow) {
+            root.select-row(max(0, root.selected-index - 1));
+            return accept;
+        } else if (event.text == Key.DownArrow) {
+            root.select-row(min(root.rows.length - 1, root.selected-index + 1));
+            return accept;
+        } else if (event.text == Key.Return) {
+            if (event.modifiers.control || event.modifiers.shift) {
+                root.copy-selected();
+            } else {
+                root.paste-selected();
             }
+            return accept;
+        } else if (event.modifiers.control && !event.modifiers.shift && (event.text == "t" || event.text == "T")) {
+            if (root.selected-has-table) { root.copy-table-selected(); }
+            return accept;
+        } else if (event.modifiers.control && !event.modifiers.shift && (event.text == "l" || event.text == "L")) {
+            if (root.selected-has-formula) { root.copy-latex-selected(); }
+            return accept;
+        } else if (event.modifiers.control && event.modifiers.shift && (event.text == "Y" || event.text == "y")) {
+            if (root.selected-has-formula) { root.copy-typst-selected(); }
+            return accept;
+        }
+        return reject;
+    }
+
+    changed search-focus-pulse => {
+        search-input.focus();
+        search-input.select-all();
+    }
+
+    changed nav-focus-pulse => {
+        nav-scope.focus();
+    }
+
+    changed confirm-clear => {
+        if (root.confirm-clear != 0) {
+            confirm-timer.running = true;
+        }
+    }
+
+    confirm-timer := Timer {
+        interval: 3s;
+        running: false;
+        triggered => {
+            root.confirm-clear = 0;
+            self.running = false;
+        }
+    }
+
+    nav-scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        capture-key-pressed(event) => {
+            if (root.detail-focused && event.text != Key.Escape) {
+                if (event.text == Key.Return && event.modifiers.control) {
+                    root.save-text(root.detail-text);
+                    root.detail-original-text = root.detail-text;
+                    return accept;
+                }
+                return reject;
+            }
+            return root.handle-nav-key(event);
         }
 
-        Text {
-            height: 24px;
-            text: root.status-text;
-            color: #475569;
-            font-size: 12px;
-            vertical-alignment: center;
-            wrap: word-wrap;
+        key-pressed(event) => {
+            return root.handle-nav-key(event);
+        }
+
+        VerticalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                height: 38px;
+                spacing: 10px;
+
+                Text {
+                    text: "历史与剪贴板";
+                    color: #0F172A;
+                    font-size: 20px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.count-label;
+                    color: #64748B;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                Button {
+                    text: root.paused ? "恢复记录" : "暂停记录";
+                    clicked => { root.toggle-pause(); }
+                }
+
+                Button {
+                    text: root.confirm-clear == 1 ? "确认清除未收藏？" : "清除未收藏";
+                    primary: root.confirm-clear == 1;
+                    clicked => {
+                        if (root.confirm-clear == 1) {
+                            root.confirm-clear = 0;
+                            root.clear-unpinned();
+                        } else {
+                            root.confirm-clear = 1;
+                        }
+                    }
+                }
+
+                Button {
+                    text: root.confirm-clear == 2 ? "确认清空全部？" : "清空全部";
+                    primary: root.confirm-clear == 2;
+                    clicked => {
+                        if (root.confirm-clear == 2) {
+                            root.confirm-clear = 0;
+                            root.clear-all();
+                        } else {
+                            root.confirm-clear = 2;
+                        }
+                    }
+                }
+
+                Button {
+                    text: "设置";
+                    clicked => { root.open-settings-requested(); }
+                }
+
+                Button {
+                    text: "收起 (Esc)";
+                    clicked => { root.hide-requested(); }
+                }
+            }
+
+            HorizontalLayout {
+                height: 36px;
+                spacing: 8px;
+
+                HistoryFilterTab {
+                    label: "全部";
+                    active: root.filter-index == 0;
+                    clicked => { root.filter-index = 0; root.filter-changed(0); }
+                }
+                HistoryFilterTab {
+                    label: "★ 收藏";
+                    active: root.filter-index == 1;
+                    clicked => { root.filter-index = 1; root.filter-changed(1); }
+                }
+                HistoryFilterTab {
+                    label: "识别记录";
+                    active: root.filter-index == 2;
+                    clicked => { root.filter-index = 2; root.filter-changed(2); }
+                }
+                HistoryFilterTab {
+                    label: "剪贴板";
+                    active: root.filter-index == 3;
+                    clicked => { root.filter-index = 3; root.filter-changed(3); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                search-input := LineEdit {
+                    width: 360px;
+                    placeholder-text: "搜索文字、引擎或模式… (↑↓ 选择，Enter 粘贴)";
+                    text <=> root.query;
+                    edited(t) => {
+                        root.query = t;
+                        root.query-changed(t);
+                    }
+
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 14px;
+
+                Rectangle {
+                    preferred-width: 380px;
+                    min-width: 300px;
+                    horizontal-stretch: 1;
+                    border-radius: 12px;
+                    background: #FFFFFF;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+
+                    if root.rows.length == 0 : Text {
+                        text: root.query != "" ? "没有匹配的记录" : "暂无记录\n用快捷键截图识别后会自动出现在这里";
+                        color: #94A3B8;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                        history-list := ScrollView {
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            x: 2px;
+                            y: 2px;
+
+                            VerticalLayout {
+                                width: history-list.width - 14px;
+                                alignment: start;
+                                spacing: 0px;
+
+                                for row[index] in root.rows : row-scope := FocusScope {
+                                    height: 72px;
+                                    focus-on-click: false;
+                                    focus-on-tab-navigation: false;
+
+                                    Rectangle {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        background: index == root.selected-index ? #EAF2FF : item-touch.has-hover ? #F8FAFC : #FFFFFF;
+                                    }
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: 4px;
+                                        height: parent.height;
+                                        background: index == root.selected-index ? #2563EB : transparent;
+                                    }
+
+                                    VerticalLayout {
+                                        x: 14px;
+                                        y: 6px;
+                                        width: parent.width - 26px;
+                                        height: parent.height - 12px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: row.preview;
+                                            color: #0F172A;
+                                            font-size: 13px;
+                                            font-weight: index == root.selected-index ? 600 : 400;
+                                            overflow: elide;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: row.pinned ? "★ " + row.mode-label : row.mode-label;
+                                                color: row.pinned ? #B45309 : #2563EB;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: (row.has-image ? "含原图 · " : "") + row.time-label;
+                                                color: #94A3B8;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                    }
+
+                                    item-touch := TouchArea {
+                                        clicked => {
+                                            root.select-row(index);
+                                        }
+                                        double-clicked => {
+                                            root.select-row(index);
+                                            root.paste-selected();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+
+
+                }
+
+                Rectangle {
+                    preferred-width: 580px;
+                    horizontal-stretch: 2;
+                    border-radius: 12px;
+                    background: #FFFFFF;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+
+                    if root.selected-id == "" : Text {
+                        text: "选择左侧一条记录查看详情\n\n快捷键：\n↑ / ↓  切换选中\nEnter  复制并粘贴回原软件\nCtrl+Enter / Shift+Enter  仅复制\nEsc  收起面板（按全局快捷键可再次呼出）\n双击条目  直接粘贴";
+                        color: #64748B;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    if root.selected-id != "" : VerticalLayout {
+                        padding: 14px;
+                        spacing: 9px;
+
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 8px;
+                            Text {
+                                text: root.selected-meta;
+                                color: #475569;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: root.selected-pinned ? "★ 取消收藏" : "☆ 收藏";
+                                clicked => { root.toggle-pin-selected(); }
+                            }
+                            Button {
+                                text: "删除";
+                                clicked => { root.delete-selected(); }
+                            }
+                        }
+
+                        if root.selected-has-image : Rectangle {
+                            height: 148px;
+                            border-radius: 8px;
+                            background: #F8FAFC;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+
+                            Image {
+                                source: root.selected-image;
+                                width: parent.width - 8px;
+                                height: parent.height - 8px;
+                                x: 4px;
+                                y: 4px;
+                                image-fit: ImageFit.contain;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            vertical-stretch: 1;
+
+                            HorizontalLayout {
+                                height: 26px;
+                                spacing: 8px;
+                                Text {
+                                    text: "识别内容（可直接修改，Ctrl+Enter 保存）";
+                                    color: #334155;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Button {
+                                    text: "保存修改";
+                                    enabled: root.detail-text != root.detail-original-text;
+                                    clicked => {
+                                        root.save-text(root.detail-text);
+                                        root.detail-original-text = root.detail-text;
+                                    }
+                                }
+                            }
+
+                            detail-edit := TextEdit {
+                                vertical-stretch: 1;
+                                text <=> root.detail-text;
+                                placeholder-text: "识别文本";
+                                changed has-focus => { root.detail-focused = self.has-focus; }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.hide-requested();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Return && event.modifiers.control) {
+                                        root.save-text(root.detail-text);
+                                        root.detail-original-text = root.detail-text;
+                                        root.status-text = "已保存修改";
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: #E2E8F0;
+                        }
+
+                        Text {
+                            text: root.selected-can-rerun ? "换引擎重新识别原图（完成后自动进剪贴板并更新本条）" : "此条没有留存原图，无法直接换引擎重识";
+                            color: root.selected-can-rerun ? #2563EB : #94A3B8;
+                            font-size: 11px;
+                        }
+
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 6px;
+                            Button { text: "文字"; enabled: root.selected-can-rerun; clicked => { root.rerun-selected("text"); } }
+                            Button { text: "智能"; enabled: root.selected-can-rerun; clicked => { root.rerun-selected("auto"); } }
+                            Button { text: "公式"; enabled: root.selected-can-rerun; clicked => { root.rerun-selected("formula"); } }
+                            Button { text: "表格"; enabled: root.selected-can-rerun; clicked => { root.rerun-selected("table"); } }
+                            Button { text: "手写"; enabled: root.selected-can-rerun; clicked => { root.rerun-selected("handwriting"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        if root.selected-has-table || root.selected-has-formula : HorizontalLayout {
+                            height: 32px;
+                            spacing: 6px;
+                            Button {
+                                text: "表格粘贴 Excel/Word (Ctrl+T)";
+                                visible: root.selected-has-table;
+                                clicked => { root.copy-table-selected(); }
+                            }
+                            Button {
+                                text: "复制 LaTeX (Ctrl+L)";
+                                visible: root.selected-has-formula;
+                                clicked => { root.copy-latex-selected(); }
+                            }
+                            Button {
+                                text: "复制 Typst (Ctrl+Shift+Y)";
+                                visible: root.selected-has-formula;
+                                clicked => { root.copy-typst-selected(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        HorizontalLayout {
+                            height: 36px;
+                            spacing: 8px;
+                            Button {
+                                text: root.selected-has-table ? "表格复制并粘贴 (Enter)" : "复制并粘贴 (Enter)";
+                                primary: true;
+                                horizontal-stretch: 2;
+                                clicked => { root.paste-selected(); }
+                            }
+                            Button {
+                                text: "仅复制";
+                                horizontal-stretch: 1;
+                                clicked => {
+                                    if (root.selected-has-table) { root.copy-table-selected(); } else { root.copy-selected(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 22px;
+                spacing: 12px;
+                Text {
+                    text: root.status-text;
+                    color: #2563EB;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "↑↓ 选择 · Enter 粘贴 · Ctrl+T 表格到Excel/Word · Ctrl+L LaTeX · Ctrl+Shift+Y Typst";
+                    color: #94A3B8;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
         }
     }
 }

@@ -12,6 +12,8 @@ use crate::{OcrError, TextExecutionProvider, TextRegion};
 
 pub(crate) struct RapidTextEngine {
     ocr: RapidOcr,
+    current_limits: (u32, u64),
+    adaptive_limits: bool,
 }
 
 impl RapidTextEngine {
@@ -22,6 +24,7 @@ impl RapidTextEngine {
         execution_provider: TextExecutionProvider,
         det_max_side: u32,
         det_max_pixels: u64,
+        adaptive_limits: bool,
     ) -> Result<Self, OcrError> {
         let cache = ModelCache::new(models_dir);
         let model_set = model_set_by_name(DEFAULT_MODEL_SET_NAME)
@@ -62,7 +65,36 @@ impl RapidTextEngine {
             );
         }
         let ocr = RapidOcr::new_with_runtime(config, runtime)?;
-        Ok(Self { ocr })
+        Ok(Self {
+            ocr,
+            current_limits: (det_max_side, det_max_pixels),
+            adaptive_limits,
+        })
+    }
+
+    fn apply_limits_for_size(&mut self, width: u32, height: u32) {
+        if !self.adaptive_limits {
+            return;
+        }
+        let (max_side, max_pixels) = crate::adaptive_text_det_limits(width, height);
+        self.set_det_limits(max_side, max_pixels);
+    }
+
+    pub(crate) fn set_det_limits(&mut self, max_side: u32, max_pixels: u64) -> bool {
+        if self.current_limits == (max_side, max_pixels) {
+            return true;
+        }
+        let limits = DetInputLimits::new(
+            Some(max_side),
+            Some(max_pixels),
+            DetOverflowBehavior::Downscale,
+        );
+        if self.ocr.set_detector_input_limits(limits) {
+            self.current_limits = (max_side, max_pixels);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn recognize(
@@ -70,6 +102,9 @@ impl RapidTextEngine {
         image_path: &Path,
         cancellation: &OcrCancellationToken,
     ) -> Result<(String, Vec<TextRegion>), OcrError> {
+        if let Ok((width, height)) = image::image_dimensions(image_path) {
+            self.apply_limits_for_size(width, height);
+        }
         let timed = self
             .ocr
             .run_path_cancellable_timed(image_path, cancellation)?;
@@ -129,6 +164,7 @@ impl RapidTextEngine {
         image: &image::RgbImage,
         cancellation: &OcrCancellationToken,
     ) -> Result<(String, Vec<TextRegion>), OcrError> {
+        self.apply_limits_for_size(image.width(), image.height());
         let timed = self.ocr.run_image_cancellable_timed(image, cancellation)?;
         let regions = timed
             .output
